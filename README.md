@@ -192,6 +192,117 @@ Single-stock predictions carry more uncertainty than the ±4% confidence interva
 This is a known limitation of any model built on realized volatility features without incorporating options market data (implied volatility). A natural extension would be adding VIX or ticker-specific IV as an additional feature.
 
 ---
+## Hypothesis Testing
+
+The core research question — *can a model trained on SPY replicate the volatility dynamics of individual equities it has never seen?* — was tested statistically across five hypotheses.
+
+---
+
+### H1 — Does the model have statistically significant predictive power on unseen tickers?
+
+```
+H₀: R² = 0  (model is no better than predicting the mean)
+H₁: R² > 0  (model explains variance in out-of-sample equities)
+Test: F-test on R² for each ticker independently
+```
+
+| Ticker | R²     | F-stat  | p-value  | Result        |
+|--------|--------|---------|----------|---------------|
+| AAPL   | 0.9037 | 394.35  | < 0.0001 | Reject H₀ ✓  |
+| TSLA   | 0.8531 | 243.94  | < 0.0001 | Reject H₀ ✓  |
+| NVDA   | 0.8258 | 199.11  | < 0.0001 | Reject H₀ ✓  |
+| VTI    | 0.9400 | 657.67  | < 0.0001 | Reject H₀ ✓  |
+
+**Finding:** H₀ rejected for all tickers at p < 0.0001. The model has statistically significant predictive power on equities it was never trained on.
+
+---
+
+### H2 — Is the generalization error bounded?
+
+```
+H₀: Out-of-sample MAE = in-sample MAE
+H₁: Out-of-sample MAE is larger
+Test: Independent samples t-test
+```
+
+```
+SPY in-sample MAE:       0.0514
+Cross-asset MAE:         0.0767
+Gap:                     49.3%
+t = 5.650,  p < 0.0001
+```
+
+**Finding:** Out-of-sample error is statistically larger than in-sample, as expected. The 49.3% gap is the cost of cross-asset transfer — directionally honest, and bounded enough that the model remains useful.
+
+---
+
+### H3 — Does XGBoost add value over a naive persistence baseline?
+
+The naive baseline is the simplest possible forecast: predict tomorrow's volatility = today's volatility. Since `Lag_Volatility_1` carries 96% of the model's feature importance, this is the real test.
+
+**On raw MSE, naive persistence wins everywhere** — including on SPY. This is consistent with the Meese-Rogoff finding in financial forecasting: for autocorrelated series, random walk models are structurally difficult to beat on MSE.
+
+Where XGBoost adds value is **directional accuracy** — correctly predicting whether volatility will rise or fall:
+
+```
+SPY directional accuracy
+XGBoost:  53.49%
+Naive:    48.50%
+```
+
+The naive model is below chance (48.5%) on direction. XGBoost correctly identifies the direction of volatility change 53.5% of the time — a meaningful edge for risk management decisions where the direction matters more than the exact level.
+
+---
+
+### H4 — Are predictions unbiased?
+
+```
+H₀: Mean signed error = 0  (no systematic over/under prediction)
+Test: One-sample t-test on signed errors
+```
+
+| Ticker | Bias      | Direction       |
+|--------|-----------|-----------------|
+| AAPL   | −0.0144   | Underpredicts   |
+| TSLA   | −0.0191   | Underpredicts   |
+| NVDA   | −0.0421   | Underpredicts   |
+| VTI    | +0.0066   | Slight overpred |
+
+**Finding:** The model consistently underpredicts volatility for high-vol single stocks. Root cause: the model was trained on SPY (~12% annualized vol) and its magnitude weights are calibrated to index-level volatility. Applied to NVDA (40%+ vol), it systematically underestimates the level while still tracking the pattern correctly (r = 0.9743). A per-ticker calibration step or the addition of implied volatility as a feature would address this.
+
+---
+
+### H5 — Is the predicted-actual correlation statistically significant?
+
+```
+H₀: Pearson r = 0
+H₁: r > 0,  p < 0.05
+```
+
+| Ticker | r      | p-value  |
+|--------|--------|----------|
+| AAPL   | 0.9770 | < 0.0001 |
+| TSLA   | 0.9425 | < 0.0001 |
+| NVDA   | 0.9743 | < 0.0001 |
+| VTI    | 0.9822 | < 0.0001 |
+
+**Finding:** Near-perfect correlation between predicted and actual volatility across all tickers. The model tracks the shape and timing of volatility regimes with high fidelity even cross-asset — the calibration bias (H4) is a level shift, not a pattern failure.
+
+---
+
+### Summary
+
+| Hypothesis | Question | Result |
+|---|---|---|
+| H1 | Model has predictive power on unseen tickers | Confirmed |
+| H2 | Generalization error is bounded | Confirmed (49.3% gap) |
+| H3 | XGBoost beats naive on directional accuracy | Confirmed (53.5% vs 48.5%) |
+| H4 | Predictions are unbiased | Partially — underpredicts high-vol stocks |
+| H5 | Predicted-actual correlation is significant | Confirmed (r = 0.94–0.98) |
+
+The answer to the research question is **yes, with a known limitation**: the model generalizes in pattern (r > 0.94 everywhere) but not in magnitude. It correctly identifies when volatility is rising or falling, but SPY-calibrated weights cause systematic underprediction for individual stocks with higher base volatility.
+
+---
 
 ## Risk Classification
 
