@@ -15,7 +15,9 @@ Predicts the **annualized 21-day realized volatility** of publicly traded equiti
 
 The core research question driving this project: **can a machine learning model trained on a single liquid index replicate the volatility dynamics of individual equities it has never seen?**
 
-The answer, based on the results here, is yes — with important caveats documented in the generalization section below.
+To answer this rigorously, the project goes beyond standard train/test evaluation. Five hypothesis tests were run against real market data — testing predictive significance, generalization error bounds, directional accuracy, prediction bias, and correlation. The answer is **yes, with a known limitation**: the model generalizes in pattern (Pearson r > 0.94 on all out-of-sample tickers) but not in magnitude. It correctly identifies when volatility is rising or falling, but SPY-calibrated weights cause systematic underprediction for individual stocks with higher base volatility — documented in H4 and addressed in the limitations section.
+
+Full methodology, statistical results, and test code in [`test.py`](test.py).
 
 ---
 
