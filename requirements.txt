@@ -7,4 +7,3 @@ scikit-learn
 xgboost
 matplotlib
 seaborn
-plotly
