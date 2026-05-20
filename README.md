@@ -8,7 +8,7 @@
 [![License](https://img.shields.io/badge/License-MIT-lightgrey?style=flat-square)](LICENSE)
 
 ---
-
+**Web App:** [ML Volatility Predictor Dashboard](https://ml-volatility-predictor-a-financial-risk-analytics-dashboard-w.streamlit.app/)
 ## Overview
 
 Predicts the **annualized 21-day realized volatility** of publicly traded equities using an XGBoost regression model trained on engineered financial features. The model is served through a Streamlit dashboard with live data from Yahoo Finance.
