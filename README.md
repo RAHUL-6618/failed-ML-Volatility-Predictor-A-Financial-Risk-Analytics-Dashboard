@@ -122,6 +122,13 @@ XGBRegressor(
 │  Confidence interval        ± 4%        SPY-calibrated      │
 └─────────────────────────────────────────────────────────────┘
 ```
+### Actual vs Predicted Volatility — SPY Test Set
+
+![Actual vs Predicted Volatility](actual_vs_predicted.png)
+
+The model tracks the shape and timing of volatility regimes closely across the full test period. The April–May 2025 spike — the sharpest stress event in the window — shows the model correctly anticipating the surge but slightly overshooting the peak before converging back. Outside stress events, predicted and actual lines are nearly indistinguishable.
+
+---
 
 ### Backtesting
 
