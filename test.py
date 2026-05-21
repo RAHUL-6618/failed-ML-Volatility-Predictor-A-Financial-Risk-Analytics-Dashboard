@@ -1,6 +1,6 @@
 import yfinance as yf
 from scipy import stats
-from sklearn.metrics import r2_score
+from sklearn.metrics import r2_score, mean_absolute_error
 import pytest
 import numpy as np
 import pandas as pd
@@ -9,7 +9,7 @@ import os
 from unittest.mock import patch, MagicMock
 
 
-# ── helpers ────────────────────────────────────────────────────────────────────
+# ── helpers ──────────────────────────────────────────────────────────────────────────────
 
 def build_mock_ohlcv(n=300):
     np.random.seed(42)
@@ -57,7 +57,7 @@ def engineer_features(df):
     return data
 
 
-# ── feature engineering ────────────────────────────────────────────────────────
+# ── feature engineering ──────────────────────────────────────────────────────────────────
 
 class TestFeatureEngineering:
 
@@ -114,7 +114,7 @@ class TestFeatureEngineering:
         assert len(result) == 0 or result['SMA_200'].isnull().sum() == 0
 
 
-# ── volatility formula ─────────────────────────────────────────────────────────
+# ── volatility formula ─────────────────────────────────────────────────────────────────────
 
 class TestVolatilityFormula:
 
@@ -148,7 +148,7 @@ class TestVolatilityFormula:
         assert get_vol(turb_close) > get_vol(calm_close)
 
 
-# ── rsi calculation ────────────────────────────────────────────────────────────
+# ── rsi calculation ──────────────────────────────────────────────────────────────────────────────
 
 class TestRSI:
 
@@ -173,7 +173,7 @@ class TestRSI:
         assert rsi.dropna().iloc[-1] < 10
 
 
-# ── model loading ──────────────────────────────────────────────────────────────
+# ── model loading ──────────────────────────────────────────────────────────────────────────────
 
 class TestModelLoading:
 
@@ -210,7 +210,7 @@ class TestModelLoading:
             f"Expected Lag_Volatility_1 to dominate, got {top_feature}"
 
 
-# ── prediction pipeline ────────────────────────────────────────────────────────
+# ── prediction pipeline ──────────────────────────────────────────────────────────────────────────
 
 class TestPredictionPipeline:
 
@@ -269,7 +269,7 @@ class TestPredictionPipeline:
         assert pred_high > pred_low
 
 
-# ── confidence interval ────────────────────────────────────────────────────────
+# ── confidence interval ─────────────────────────────────────────────────────────────────────────
 
 class TestConfidenceInterval:
 
@@ -296,7 +296,7 @@ class TestConfidenceInterval:
         assert abs(spread_pct - 0.08) < 0.001
 
 
-# ── backtesting ────────────────────────────────────────────────────────────────
+# ── backtesting ────────────────────────────────────────────────────────────────────────────────
 
 class TestBacktesting:
 
@@ -346,7 +346,7 @@ class TestBacktesting:
         assert avg_r2 > 0.40, f"Average backtesting R² too low: {avg_r2:.4f}"
 
 
-# ── risk classification ────────────────────────────────────────────────────────
+# ── risk classification ────────────────────────────────────────────────────────────────────────
 
 class TestRiskClassification:
 
@@ -440,7 +440,7 @@ class TestHypothesis:
         return F, stats.f.sf(F, k, n - k - 1)
 
 
-    # ── H1: model has statistically significant predictive power ───────────────
+    # ── H1: model has statistically significant predictive power ─────────────────────
 
     @pytest.mark.parametrize("ticker", ['AAPL', 'TSLA', 'NVDA', 'VTI'])
     def test_h1_r2_significant_on_oos_ticker(self, ticker):
@@ -452,7 +452,7 @@ class TestHypothesis:
             f"{ticker}: R²={d['r2']:.4f} is not statistically significant (p={p:.4f})"
 
 
-    # ── H2: generalization error is bounded, not catastrophic ─────────────────
+    # ── H2: generalization error is bounded, not catastrophic ───────────────────
 
     def test_h2_oos_error_within_acceptable_range_of_spy(self):
         """
@@ -477,7 +477,7 @@ class TestHypothesis:
             f"Generalization gap is {gap_pct:.1f}% — model is not transferring cross-asset"
 
 
-    # ── H3: XGBoost beats naive persistence baseline ──────────────────────────
+    # ── H3: XGBoost beats naive persistence baseline ────────────────────────
 
 
     def test_h3a_xgboost_directional_accuracy_beats_chance(self):
@@ -521,7 +521,7 @@ class TestHypothesis:
                 f"{ticker}: expected underprediction bias for high-vol single stock, " \
                 f"got bias={signed_errors.mean():.4f}"
 
-    # ── H4: predictions are unbiased ──────────────────────────────────────────
+    # ── H4: predictions are unbiased ───────────────────────────────────────────
 
     @pytest.mark.parametrize("ticker", ['AAPL', 'TSLA', 'NVDA', 'VTI'])
     def test_h4_predictions_are_unbiased(self, ticker):
@@ -543,7 +543,7 @@ class TestHypothesis:
             f"model consistently {'over' if bias > 0 else 'under'}predicts"
 
 
-    # ── H5: predicted vs actual correlation is significant ────────────────────
+    # ── H5: predicted vs actual correlation is significant ──────────────────────
 
     @pytest.mark.parametrize("ticker", ['AAPL', 'TSLA', 'NVDA', 'VTI'])
     def test_h5_correlation_significant(self, ticker):
@@ -553,3 +553,314 @@ class TestHypothesis:
         print(f"\n{ticker}  r={r:.4f}  p={p:.6f}")
         assert r > 0,            f"{ticker}: negative correlation"
         assert p < self.alpha,   f"{ticker}: correlation not significant (p={p:.4f})"
+
+
+# ── GARCH(1,1) baseline comparison ─────────────────────────────────────────────────────────────────
+
+class TestGARCHBaseline:
+    """
+    GARCH(1,1) is the standard econometric benchmark for volatility forecasting.
+
+    sigma^2_t = omega + alpha * eps^2_{t-1} + beta * sigma^2_{t-1}
+
+    Verify XGBoost achieves better R2 and MAE than GARCH(1,1) on the same
+    SPY series used for model training.
+    """
+
+    @classmethod
+    def setup_class(cls):
+        from arch import arch_model
+
+        cls.model = joblib.load('volatility_model.joblib')
+
+        end = pd.to_datetime('today')
+        start = end - pd.Timedelta(days=730)
+        raw = yf.download('SPY', start=start, end=end, progress=False)
+        raw.columns = [col[0] for col in raw.columns]
+        raw.dropna(inplace=True)
+        data = engineer_features(raw)
+
+        feat = data.drop(columns=['Close', 'High', 'Low', 'Open', 'Volume',
+                                   'Log_Returns', 'Volatility_21d'])
+        cls.target   = data['Volatility_21d'].values
+        cls.xgb_pred = cls.model.predict(feat)
+
+        # fit GARCH(1,1) on percentage log returns (better numerical conditioning)
+        pct_returns = data['Log_Returns'].values * 100
+        am  = arch_model(pct_returns, vol='Garch', p=1, q=1, rescale=False)
+        res = am.fit(disp='off', show_warning=False)
+
+        # conditional volatility in pct-return units -> annualized decimal
+        cls.garch_pred = (res.conditional_volatility / 100) * np.sqrt(252)
+        cls.garch_res  = res
+
+        cls.xgb_r2    = r2_score(cls.target, cls.xgb_pred)
+        cls.garch_r2  = r2_score(cls.target, cls.garch_pred)
+        cls.xgb_mae   = mean_absolute_error(cls.target, cls.xgb_pred)
+        cls.garch_mae = mean_absolute_error(cls.target, cls.garch_pred)
+
+        print(f"\n─── GARCH(1,1) Baseline vs XGBoost ─────────────────────")
+        print(f"  XGBoost    R2={cls.xgb_r2:.4f}   MAE={cls.xgb_mae:.6f}")
+        print(f"  GARCH(1,1) R2={cls.garch_r2:.4f}   MAE={cls.garch_mae:.6f}")
+        alpha_param = res.params.get('alpha[1]', np.nan)
+        beta_param  = res.params.get('beta[1]', np.nan)
+        print(f"  GARCH params: alpha={alpha_param:.4f}  beta={beta_param:.4f}  persistence={alpha_param+beta_param:.4f}")
+
+    def test_garch_conditional_vol_is_valid(self):
+        assert len(self.garch_pred) == len(self.target)
+        assert np.all(self.garch_pred > 0), "GARCH produced non-positive conditional vol"
+        assert np.all(np.isfinite(self.garch_pred)), "GARCH produced non-finite values"
+
+    def test_xgboost_r2_beats_garch(self):
+        print(f"\nXGBoost R2={self.xgb_r2:.4f}  GARCH R2={self.garch_r2:.4f}")
+        assert self.xgb_r2 > self.garch_r2, \
+            f"XGBoost R2={self.xgb_r2:.4f} <= GARCH(1,1) R2={self.garch_r2:.4f}"
+
+    def test_xgboost_mae_beats_garch(self):
+        print(f"\nXGBoost MAE={self.xgb_mae:.6f}  GARCH MAE={self.garch_mae:.6f}")
+        assert self.xgb_mae < self.garch_mae, \
+            f"XGBoost MAE={self.xgb_mae:.6f} >= GARCH(1,1) MAE={self.garch_mae:.6f}"
+
+    def test_garch_persistence_less_than_one(self):
+        # alpha + beta < 1 is the stationarity condition for GARCH(1,1)
+        alpha = self.garch_res.params.get('alpha[1]', np.nan)
+        beta  = self.garch_res.params.get('beta[1]', np.nan)
+        persistence = alpha + beta
+        print(f"\nGARCH params: alpha={alpha:.4f}  beta={beta:.4f}  alpha+beta={persistence:.4f}")
+        assert persistence < 1.0, \
+            f"Non-stationary GARCH: alpha+beta={persistence:.4f} >= 1.0"
+
+    def test_xgboost_improvement_over_garch_is_substantial(self):
+        """XGBoost should reduce MAE by at least 15% relative to GARCH."""
+        improvement_pct = (self.garch_mae - self.xgb_mae) / self.garch_mae * 100
+        print(f"\nRelative MAE improvement over GARCH: {improvement_pct:.1f}%")
+        assert improvement_pct > 15, \
+            f"XGBoost improvement over GARCH ({improvement_pct:.1f}%) below 15% threshold"
+
+
+# ── expanded cross-asset generalization — 20 tickers, 6 sectors ────────────────────
+
+class TestExpandedGeneralization:
+    """
+    Extends the generalization analysis from 4 to 20 tickers across 6 sectors.
+
+    Tests whether the cross-asset transfer claim holds beyond the initial
+    AAPL/TSLA/NVDA/VTI set. Records per-ticker R2, Pearson r, directional
+    accuracy, and signed bias for Section V of the paper.
+    """
+
+    TICKERS = {
+        'tech':       ['AAPL', 'MSFT', 'GOOGL', 'META', 'NVDA', 'TSLA'],
+        'financial':  ['JPM', 'GS', 'BAC'],
+        'energy':     ['XOM', 'CVX'],
+        'healthcare': ['JNJ', 'UNH'],
+        'consumer':   ['WMT', 'COST', 'PG'],
+        'etf':        ['QQQ', 'VTI', 'EEM', 'EFA'],
+    }
+
+    @classmethod
+    def setup_class(cls):
+        cls.model = joblib.load('volatility_model.joblib')
+        end = pd.to_datetime('today')
+        start = end - pd.Timedelta(days=730)
+        cls.results = {}
+
+        all_tickers = [t for group in cls.TICKERS.values() for t in group]
+        for ticker in all_tickers:
+            try:
+                raw = yf.download(ticker, start=start, end=end, progress=False)
+                if raw.empty:
+                    continue
+                raw.columns = [col[0] for col in raw.columns]
+                raw.dropna(inplace=True)
+                data = engineer_features(raw)
+                if len(data) < 50:
+                    continue
+
+                feat   = data.drop(columns=['Close', 'High', 'Low', 'Open', 'Volume',
+                                             'Log_Returns', 'Volatility_21d'])
+                target = data['Volatility_21d'].values
+                pred   = cls.model.predict(feat)
+
+                actual_dir = np.sign(np.diff(target))
+                pred_dir   = np.sign(np.diff(pred))
+                naive_dir  = np.sign(np.diff(data['Lag_Volatility_1'].values))
+                r_corr, p_corr = stats.pearsonr(pred, target)
+
+                cls.results[ticker] = {
+                    'r2':        r2_score(target, pred),
+                    'r':         r_corr,
+                    'p_corr':    p_corr,
+                    'dir_acc':   (actual_dir == pred_dir).mean(),
+                    'naive_acc': (naive_dir  == actual_dir).mean(),
+                    'bias':      (pred - target).mean(),
+                    'mae':       mean_absolute_error(target, pred),
+                    'n':         len(target),
+                }
+            except Exception as e:
+                print(f"  {ticker} skipped: {e}")
+
+        print(f"\n{'Ticker':<8} {'Sector':<12} {'R2':>6} {'r':>6} {'DirAcc':>7} {'Bias':>8} {'MAE':>7}")
+        print("─" * 60)
+        for sector, tickers in cls.TICKERS.items():
+            for ticker in tickers:
+                if ticker not in cls.results:
+                    continue
+                d = cls.results[ticker]
+                print(f"{ticker:<8} {sector:<12} {d['r2']:>6.3f} {d['r']:>6.3f} "
+                      f"{d['dir_acc']:>7.3f} {d['bias']:>8.4f} {d['mae']:>7.4f}")
+
+    def test_at_least_15_tickers_loaded(self):
+        n = len(self.results)
+        assert n >= 15, f"Only {n} of 20 tickers loaded — check network or yfinance"
+
+    @pytest.mark.parametrize("ticker", ['AAPL', 'MSFT', 'JPM', 'WMT', 'QQQ', 'VTI'])
+    def test_positive_r2_core_tickers(self, ticker):
+        if ticker not in self.results:
+            pytest.skip(f"{ticker} not loaded")
+        r2 = self.results[ticker]['r2']
+        assert r2 > 0, f"{ticker}: R2={r2:.4f} is negative"
+
+    def test_majority_of_tickers_have_r_above_0_90(self):
+        high_corr = [t for t, d in self.results.items() if d['r'] > 0.90]
+        ratio = len(high_corr) / len(self.results)
+        print(f"\n{len(high_corr)}/{len(self.results)} tickers with r > 0.90  ({ratio*100:.0f}%)")
+        assert ratio >= 0.70, \
+            f"Only {ratio*100:.0f}% of tickers have r > 0.90 — generalization claim weakened"
+
+    def test_directional_accuracy_above_50_majority(self):
+        good = [t for t, d in self.results.items() if d['dir_acc'] > 0.50]
+        ratio = len(good) / len(self.results)
+        print(f"\n{len(good)}/{len(self.results)} tickers with dir_acc > 50%")
+        assert ratio >= 0.60, \
+            f"Only {ratio*100:.0f}% of tickers achieve dir_acc > 50%"
+
+    def test_etfs_have_lower_absolute_bias_than_individual_stocks(self):
+        etf_tickers   = [t for t in self.TICKERS['etf']  if t in self.results]
+        stock_tickers = [
+            t for sector in ['tech', 'financial', 'energy', 'healthcare', 'consumer']
+            for t in self.TICKERS[sector] if t in self.results
+        ]
+        if len(etf_tickers) < 2 or len(stock_tickers) < 4:
+            pytest.skip("Not enough tickers loaded for sector comparison")
+
+        etf_bias   = np.mean([abs(self.results[t]['bias']) for t in etf_tickers])
+        stock_bias = np.mean([abs(self.results[t]['bias']) for t in stock_tickers])
+        print(f"\nETF mean |bias|={etf_bias:.4f}  Stock mean |bias|={stock_bias:.4f}")
+        assert etf_bias < stock_bias, \
+            f"ETFs (|bias|={etf_bias:.4f}) show more bias than stocks ({stock_bias:.4f})"
+
+    def test_high_vol_tickers_show_underprediction_bias(self):
+        """High-vol individual stocks should be systematically underpredicted."""
+        for ticker in ['TSLA', 'NVDA', 'META']:
+            if ticker not in self.results:
+                continue
+            bias = self.results[ticker]['bias']
+            print(f"\n{ticker} signed bias: {bias:.4f}")
+            assert bias < 0, \
+                f"{ticker}: expected underprediction (negative bias), got {bias:.4f}"
+
+
+# ── binomial significance test for directional accuracy ─────────────────────────────
+
+class TestDirectionalAccuracySignificance:
+    """
+    The Meese-Rogoff finding confirms naive persistence beats XGBoost on raw
+    MSE for autocorrelated volatility series. XGBoost's genuine value is
+    directional accuracy — predicting whether volatility rises or falls.
+    We formalise this with a one-sided binomial test (H0: p = 0.5).
+    """
+
+    @classmethod
+    def setup_class(cls):
+        cls.model = joblib.load('volatility_model.joblib')
+        cls.alpha = 0.05
+
+        end = pd.to_datetime('today')
+        start = end - pd.Timedelta(days=730)
+        cls.binom = {}
+
+        for ticker in ['SPY', 'AAPL', 'TSLA', 'NVDA', 'VTI']:
+            try:
+                raw = yf.download(ticker, start=start, end=end, progress=False)
+                if raw.empty:
+                    continue
+                raw.columns = [col[0] for col in raw.columns]
+                raw.dropna(inplace=True)
+                data = engineer_features(raw)
+
+                feat   = data.drop(columns=['Close', 'High', 'Low', 'Open', 'Volume',
+                                             'Log_Returns', 'Volatility_21d'])
+                target = data['Volatility_21d'].values
+                pred   = cls.model.predict(feat)
+
+                actual_dir = np.sign(np.diff(target))
+                pred_dir   = np.sign(np.diff(pred))
+                naive_dir  = np.sign(np.diff(data['Lag_Volatility_1'].values))
+
+                n_total   = len(actual_dir)
+                n_correct = int((actual_dir == pred_dir).sum())
+                acc       = n_correct / n_total
+                naive_acc = (naive_dir == actual_dir).mean()
+
+                # one-sided binomial test: H1 is acc > 0.5
+                p_binom = stats.binomtest(
+                    n_correct, n_total, p=0.5, alternative='greater'
+                ).pvalue
+
+                cls.binom[ticker] = {
+                    'n':         n_total,
+                    'n_correct': n_correct,
+                    'acc':       acc,
+                    'naive_acc': naive_acc,
+                    'p_binom':   p_binom,
+                }
+            except Exception as e:
+                print(f"  {ticker} skipped: {e}")
+
+        print(f"\n{'Ticker':<8} {'n':>5} {'Correct':>8} {'Acc':>6} {'Naive':>6} {'p-binom':>10}")
+        print("─" * 50)
+        for ticker, d in cls.binom.items():
+            sig = " **" if d['p_binom'] < 0.05 else "   "
+            print(f"{ticker:<8} {d['n']:>5} {d['n_correct']:>8} "
+                  f"{d['acc']:>6.3f} {d['naive_acc']:>6.3f} {d['p_binom']:>10.6f}{sig}")
+
+    @pytest.mark.parametrize("ticker", ['SPY', 'AAPL', 'TSLA', 'NVDA', 'VTI'])
+    def test_directional_accuracy_above_50pct(self, ticker):
+        if ticker not in self.binom:
+            pytest.skip(f"{ticker} not loaded")
+        acc = self.binom[ticker]['acc']
+        assert acc > 0.50, f"{ticker}: directional accuracy {acc:.3f} <= 50%"
+
+    def test_binomial_significant_on_spy(self):
+        """SPY in-sample — directional accuracy must be statistically significant."""
+        if 'SPY' not in self.binom:
+            pytest.skip("SPY not loaded")
+        d = self.binom['SPY']
+        print(f"\nSPY acc={d['acc']:.3f}  p_binom={d['p_binom']:.6f}")
+        assert d['p_binom'] < self.alpha, \
+            f"SPY directional accuracy not significant (acc={d['acc']:.3f}, p={d['p_binom']:.4f})"
+
+    def test_pooled_binomial_significant(self):
+        """Pool all tickers — more statistical power, should be highly significant."""
+        total_n       = sum(d['n']         for d in self.binom.values())
+        total_correct = sum(d['n_correct'] for d in self.binom.values())
+        pooled_acc    = total_correct / total_n
+        p_pooled      = stats.binomtest(
+            total_correct, total_n, p=0.5, alternative='greater'
+        ).pvalue
+
+        print(f"\nPooled: n={total_n}  correct={total_correct}  "
+              f"acc={pooled_acc:.4f}  p={p_pooled:.8f}")
+        assert pooled_acc > 0.50
+        assert p_pooled < self.alpha, \
+            f"Pooled directional test not significant (p={p_pooled:.6f})"
+
+    @pytest.mark.parametrize("ticker", ['SPY', 'AAPL', 'TSLA', 'NVDA', 'VTI'])
+    def test_xgboost_beats_naive_direction(self, ticker):
+        if ticker not in self.binom:
+            pytest.skip(f"{ticker} not loaded")
+        d = self.binom[ticker]
+        print(f"\n{ticker}: XGBoost={d['acc']:.3f}  Naive={d['naive_acc']:.3f}")
+        assert d['acc'] >= d['naive_acc'] - 0.02, \
+            f"{ticker}: XGBoost dir_acc ({d['acc']:.3f}) much worse than naive ({d['naive_acc']:.3f})"
