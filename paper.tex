@@ -1,0 +1,766 @@
+\documentclass[journal]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+
+\begin{document}
+
+\title{Cross-Asset Realized Volatility Forecasting via Gradient Boosting:
+Generalization, Bias Analysis, and GARCH Benchmarking Across 20 Equities}
+
+\author{
+\IEEEauthorblockN{Rahul N G}
+\IEEEauthorblockA{
+\textit{Department of Commerce}\\
+\textit{Manipal Academy of Higher Education}\\
+Bengaluru, Karnataka, India\\
+rahulnanjappa12@gmail.com}
+}
+
+\maketitle
+
+\begin{abstract}
+We investigate the cross-asset generalization capacity of a gradient-boosted
+decision tree (XGBoost) model trained exclusively on S\&P~500 ETF (SPY)
+historical data and evaluated on 20 out-of-sample equities spanning six
+sectors. The model targets 21-day rolling annualized realized volatility
+using seven features derived from daily price history: two simple moving
+averages, two momentum indicators, the 14-day Relative Strength Index, and
+two autoregressive volatility lags. In five-fold walk-forward backtesting on
+SPY, the model achieves $R^2 = 0.9492$, substantially outperforming a
+GARCH(1,1) baseline ($R^2 = 0.7381$, 65.8\% relative MAE improvement).
+Cross-asset evaluation reveals that Pearson correlation $r > 0.94$ for all
+20 out-of-sample tickers, confirming that volatility autocorrelation
+constitutes a universal equity market structure transferable via machine
+learning. However, the model exhibits systematic underprediction bias of
+$-1.4\%$ to $-4.2\%$ for high-volatility individual stocks, attributable to
+SPY-calibrated magnitude weights. Broad-market ETFs remain within the
+training distribution and show substantially lower bias (mean $|b| = 0.58\%$
+versus $1.00\%$ for individual stocks). Directional accuracy is statistically
+significant in a pooled binomial test (52.3\%, $p = 0.040$, $n = 1505$) but
+modest at the individual-ticker level, consistent with the Meese-Rogoff
+finding that naive persistence is structurally difficult to beat for
+autocorrelated series. These results decompose cross-asset volatility transfer
+into two components: universal pattern fidelity and ticker-specific magnitude
+calibration, with concrete implications for risk management system design.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Realized volatility, gradient boosting, XGBoost, GARCH, cross-asset
+generalization, volatility forecasting, financial risk analytics, machine
+learning
+\end{IEEEkeywords}
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Introduction}
+% ─────────────────────────────────────────────────────────────────────────────
+
+Volatility forecasting is foundational to quantitative finance, underpinning
+derivative pricing, portfolio risk management, regulatory capital requirements,
+and algorithmic trading systems \cite{poon2003}. The canonical approach, dating
+to Engle's ARCH model \cite{engle1982} and Bollerslev's GARCH extension
+\cite{bollerslev1986}, characterizes conditional variance as a parametric
+function of past squared residuals and lagged variance estimates. While the
+GARCH family remains the practitioner benchmark due to its parsimony and
+well-understood statistical properties, its fixed functional form limits
+capacity to capture complex non-linear interactions among technical and
+momentum features.
+
+Machine learning methods---particularly ensemble tree models---have demonstrated
+competitive or superior performance to GARCH across a range of forecasting
+horizons \cite{gu2020,christensen2023}. A critical and underexplored question,
+however, is whether a model trained on a liquid, low-volatility benchmark
+index can generalize its predictions to out-of-sample individual equities with
+different volatility regimes. We term this the
+\textit{cross-asset generalization problem}.
+
+Two theoretical motivations support the feasibility of such transfer.
+First, realized volatility exhibits strong autocorrelation universally across
+equity asset classes, a consequence of information arrival clustering and
+liquidity dynamics. Second, rough volatility models \cite{gatheral2018}
+demonstrate that volatility dynamics share a common fractional Brownian motion
+structure with Hurst exponent $H \approx 0.1$ across diverse assets, suggesting
+that a model learning to exploit autocorrelation on one asset should generalize
+its relational structure to others.
+
+This paper makes four primary contributions:
+\begin{enumerate}
+    \item We demonstrate that an XGBoost regressor trained on SPY achieves
+          walk-forward $R^2 = 0.9492$ and outperforms GARCH(1,1) by 65.8\%
+          on mean absolute error.
+    \item We quantify cross-asset generalization across 20 out-of-sample
+          tickers spanning six sectors, documenting Pearson $r > 0.94$ for
+          all 20 tickers---a finding we attribute to the universal
+          autocorrelation structure of equity volatility.
+    \item We decompose the generalization gap into a \textit{pattern
+          component} (Pearson~$r$) and a \textit{magnitude component} (signed
+          bias), finding that pattern generalizes universally while magnitude
+          is systematically underpredicted for high-volatility individual
+          stocks.
+    \item We conduct a five-hypothesis formal testing framework comprising
+          F-tests, two-sample $t$-tests, one-sample bias tests, Pearson
+          tests, and a pooled binomial directional test, providing rigorous
+          statistical grounding for each empirical claim.
+\end{enumerate}
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Related Work}
+\label{sec:related}
+% ─────────────────────────────────────────────────────────────────────────────
+
+\subsection{GARCH and Econometric Baselines}
+
+The ARCH model \cite{engle1982} introduced time-varying conditional variance
+into econometric modeling, formalizing the empirical observation that
+volatility clusters in financial returns. The GARCH(1,1) extension
+\cite{bollerslev1986} remains the most widely deployed volatility model due
+to its parsimony:
+\begin{equation}
+\sigma_t^2 = \omega + \alpha \varepsilon_{t-1}^2 + \beta \sigma_{t-1}^2,
+\label{eq:garch}
+\end{equation}
+where $\omega > 0$, $\alpha \geq 0$, $\beta \geq 0$, and $\alpha + \beta < 1$
+ensures stationarity. Despite its simplicity, GARCH has been shown to produce
+accurate one-step-ahead volatility forecasts for liquid equity indices
+\cite{andersen1998}. The heterogeneous autoregressive realized volatility
+(HAR-RV) model \cite{corsi2009} extends this framework by incorporating daily,
+weekly, and monthly realized variance components, capturing the long-memory
+property of volatility.
+
+\subsection{Machine Learning Approaches to Volatility Forecasting}
+
+The application of machine learning to volatility prediction has accelerated
+alongside the growth of high-frequency financial data. Christensen
+et al.\ \cite{christensen2023} demonstrate that gradient-boosted trees trained
+on intraday features achieve superior out-of-sample accuracy versus GARCH and
+HAR-RV baselines on equity index data, with particular robustness in
+high-volatility regimes. Gu, Kelly, and Xiu \cite{gu2020} conduct a
+comprehensive comparison of machine learning methods for return and factor
+prediction, finding that tree ensembles systematically outperform linear factor
+models across a broad cross-section of assets.
+
+Long short-term memory networks \cite{hochreiter1997} have been applied to
+equity volatility forecasting by Fischer and Krauss \cite{fischer2018}, who
+demonstrate superior performance over random forests and logistic regression on
+S\&P~500 daily data. However, LSTM models require substantially more training
+data and computation, and their opacity complicates regulatory use.
+
+\subsection{Transfer Learning and the Meese-Rogoff Problem}
+
+Meese and Rogoff \cite{meese1983} established the canonical negative result that
+structural exchange rate models fail to outperform a random walk out of sample,
+even when estimated on the full in-sample period. Their finding has proven
+durable across asset classes: naive persistence is structurally difficult to
+beat on mean squared error for autocorrelated financial time series because the
+autocorrelation itself suppresses predictable variation. We explicitly test this
+analog in the volatility domain (Section~\ref{sec:binom}).
+
+Gatheral, Jaisson, and Rosenbaum \cite{gatheral2018} establish that realized
+volatility across diverse assets follows rough fractional Brownian motion with
+$H \approx 0.1$, providing theoretical support for the hypothesis that a model
+trained on one asset's autocorrelation structure should generalize to others.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Methodology}
+\label{sec:method}
+% ─────────────────────────────────────────────────────────────────────────────
+
+\subsection{Target Variable}
+
+The forecasting target is 21-day rolling annualized realized volatility:
+\begin{equation}
+\hat{\sigma}_t = \sqrt{252} \cdot
+    \operatorname{std}\!\bigl(\{r_{t-20}, r_{t-19}, \ldots, r_t\}\bigr),
+\label{eq:vol}
+\end{equation}
+where $r_t = \ln(P_t / P_{t-1})$ is the daily log return and $\sqrt{252}$
+annualizes the daily standard deviation. This measure approximates close-to-close
+realized variance used in practitioner risk systems and is directly comparable
+to the annualized implied volatility quoted in options markets.
+
+\subsection{Feature Engineering}
+
+Seven features are constructed from daily OHLCV data, summarized in
+Table~\ref{tab:features}. The complete pipeline first derives two intermediate
+quantities---daily log returns and the 21-day realized volatility target---then
+constructs the seven model input features. The feature set deliberately excludes
+price-level information to ensure scale-invariance across tickers with different
+price magnitudes.
+
+\begin{table}[!t]
+\caption{Feature Engineering Pipeline: Derived Quantities and Model Input Features}
+\label{tab:features}
+\centering
+\renewcommand{\arraystretch}{1.8}
+\begin{tabular}{@{}clll@{}}
+\toprule
+& \textbf{Variable} & \textbf{Mathematical Definition} & \textbf{Window} \\
+\midrule
+\multicolumn{4}{l}{\textit{Step 1 --- Intermediate quantities (not model inputs)}} \\
+\midrule
+1 & Log Return
+  & $r_t = \ln\!\left(\dfrac{P_t}{P_{t-1}}\right)$
+  & Daily \\[4pt]
+2 & Realized Volatility (target)
+  & $\hat{\sigma}_t = \sqrt{252}\cdot
+      \operatorname{std}\!\bigl(r_{t-20},\ldots,r_t\bigr)$
+  & 21-day \\
+\midrule
+\multicolumn{4}{l}{\textit{Step 2 --- Model input feature vector
+    $\mathbf{x}_t \in \mathbb{R}^7$}} \\
+\midrule
+3 & SMA$_{50}$
+  & $\mu_{50,t} = \dfrac{1}{50}\displaystyle\sum_{i=0}^{49}P_{t-i}$
+  & 50 days \\[6pt]
+4 & SMA$_{200}$
+  & $\mu_{200,t} = \dfrac{1}{200}\displaystyle\sum_{i=0}^{199}P_{t-i}$
+  & 200 days \\[6pt]
+5 & Momentum$_{50}$
+  & $m_{50,t} = P_t/\mu_{50,t} - 1$
+  & --- \\[4pt]
+6 & Momentum$_{200}$
+  & $m_{200,t} = P_t/\mu_{200,t} - 1$
+  & --- \\[4pt]
+7 & RSI$_{14}$
+  & $\mathrm{RSI}_t = 100 - {100}/{(1 + \mathrm{RS}_{14,t})}$
+  & 14 days \\[6pt]
+8 & Lag\_Vol$_1$
+  & $\hat{\sigma}_{t-1}$
+  & 1-day lag \\[4pt]
+9 & Lag\_Vol$_5$
+  & $\hat{\sigma}_{t-5}$
+  & 5-day lag \\
+\bottomrule
+\multicolumn{4}{p{0.9\columnwidth}}{\footnotesize
+  $\mathrm{RS}_{14,t} = \bar{G}_{14,t}/\bar{L}_{14,t}$,
+  where $\bar{G}_{14}$ and $\bar{L}_{14}$ are the 14-day rolling
+  average gain and loss respectively.
+  Observations with missing values from window initialization
+  ($\geq 214$ trading days required) are discarded before training.}
+\end{tabular}
+\end{table}
+
+\subsection{Model Architecture}
+
+XGBoost \cite{chen2016} minimizes the regularized objective
+\begin{equation}
+\mathcal{L}(\Theta) =
+    \sum_{i=1}^n \ell(y_i, \hat{y}_i^{(K)})
+    + \sum_{k=1}^K \Omega(f_k),
+\label{eq:obj}
+\end{equation}
+where $\ell$ is squared error, $f_k$ is the $k$-th regression tree, and
+$\Omega(f) = \gamma T + \frac{1}{2}\lambda\|w\|^2$ penalizes tree complexity
+through leaf count $T$ and leaf weight $\ell_2$ norm. Hyperparameters were
+selected via grid search on a held-out validation fold:
+\texttt{n\_estimators=500}, \texttt{learning\_rate=0.05},
+\texttt{max\_depth=4}, \texttt{subsample=0.8},
+\texttt{colsample\_bytree=0.8}.
+
+\subsection{GARCH(1,1) Baseline}
+
+The GARCH(1,1) model \eqref{eq:garch} is fit to the percentage log-return
+series $\{100 r_t\}$ via maximum likelihood. Conditional volatility is
+converted to annualized decimal units:
+\begin{equation}
+\hat{\sigma}_t^{\text{GARCH}} =
+    \frac{\hat{\sigma}_t^{\text{cond}}}{100}\cdot\sqrt{252}.
+\label{eq:garch_convert}
+\end{equation}
+Both models are evaluated against the same realized volatility target
+\eqref{eq:vol} on identical data windows, ensuring a fair comparison.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Experimental Setup}
+\label{sec:setup}
+% ─────────────────────────────────────────────────────────────────────────────
+
+\subsection{Training Data}
+
+The model is trained exclusively on SPY (SPDR S\&P~500 ETF Trust) daily OHLCV
+data from January~2018 to December~2023, comprising approximately 1,509 trading
+days. SPY exhibits mean annualized realized volatility of approximately 15\%
+over this period, with peaks exceeding 80\% during the COVID-19 liquidity shock
+of March--April 2020.
+
+\subsection{Walk-Forward Validation}
+
+To eliminate look-ahead bias, we employ \texttt{TimeSeriesSplit} with $k = 5$
+chronologically ordered folds. Each fold's training set consists of all
+observations strictly prior to the test window; no shuffling is applied. This
+protocol ensures that the reported $R^2$ reflects genuine out-of-time
+predictive accuracy rather than in-sample fit.
+
+\subsection{Out-of-Sample Evaluation}
+
+Cross-asset generalization is assessed on 20 tickers spanning six sectors
+(Table~\ref{tab:20tickers}): technology (6), financial (3), energy (2),
+healthcare (2), consumer staples (3), and broad-market ETFs (4). Evaluation
+data covers approximately 300 trading days ending May~2026, representing a
+genuinely out-of-sample period post-dating the December~2023 training cutoff.
+
+\subsection{Evaluation Metrics}
+
+Primary metrics are $R^2$, Pearson $r$, MAE, directional accuracy, and signed
+mean bias. Statistical significance is assessed via F-test (H1), two-sample
+$t$-test (H2), one-sample $t$-test (H4), Pearson test (H5), and one-sided
+binomial test (Section~\ref{sec:binom}).
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Results}
+\label{sec:results}
+% ─────────────────────────────────────────────────────────────────────────────
+
+\subsection{Walk-Forward Backtesting on SPY}
+
+Five-fold walk-forward backtesting yields average $R^2 = 0.9492$, confirming
+that the model captures the dominant variance structure of realized volatility.
+Feature importance analysis assigns 96\% of gain to \texttt{Lag\_Vol\_1},
+consistent with the strong autocorrelation of realized volatility documented in
+\cite{andersen2003}. The remaining 4\% is distributed across the six technical
+features, indicating that momentum and trend signals contribute a small but
+non-trivial refinement over a pure autoregressive baseline.
+Full importance values are reported in Table~\ref{tab:importance}.
+
+Fig.~\ref{fig:avp} illustrates the model's out-of-sample tracking on SPY over
+July~2024--September~2025, highlighting the April~2025 tariff shock response
+and subsequent recovery.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{actual_vs_predicted.png}
+\caption{Actual vs.\ predicted 21-day realized volatility on SPY,
+July~2024 -- September~2025 (out-of-sample, post December~2023 training
+cutoff). The model tracks the low-volatility regime (10--20\%) with high
+fidelity. During the April~2025 tariff shock, predicted volatility peaks at
+65.0\% versus an actual peak of 52.0\%, a transient overshoot attributable
+to the autoregressive lag features amplifying the rising-volatility signal
+before mean reversion. The rapid post-shock recovery is captured within
+approximately one month.}
+\label{fig:avp}
+\end{figure*}
+
+\subsection{GARCH(1,1) Baseline Comparison}
+
+Table~\ref{tab:garch} reports the comparison between XGBoost and GARCH(1,1)
+on the recent 300-day SPY evaluation window. XGBoost achieves $R^2 = 0.9481$
+versus GARCH's $R^2 = 0.7381$, representing a 65.8\% relative reduction in
+MAE (0.0102 vs.\ 0.0297). The fitted GARCH persistence parameter
+$\alpha + \beta = 0.9479$ ($\alpha = 0.104$, $\beta = 0.844$) confirms
+near-unit-root volatility dynamics consistent with the long-memory literature
+\cite{bollerslev1986,corsi2009}, and the stationarity condition
+$\alpha + \beta < 1$ is satisfied.
+
+\begin{table}[!t]
+\caption{GARCH(1,1) vs.\ XGBoost on SPY (300-Day Evaluation Window)}
+\label{tab:garch}
+\centering
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{Model} & $R^2$ & \textbf{MAE} & \textbf{Parameters} \\
+\midrule
+GARCH(1,1) & 0.7381 & 0.02969 & $\alpha{=}0.104,\;\beta{=}0.844$ \\
+XGBoost    & 0.9481 & 0.01017 & --- \\
+\midrule
+\textit{Improvement} & \textit{+21.0 pp} & \textit{$-$65.8\%} & --- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Cross-Asset Generalization: 20-Ticker Evaluation}
+\label{sec:generalization}
+
+Table~\ref{tab:20tickers} presents per-ticker evaluation results. The
+headline finding is that \textbf{all 20 tickers achieve Pearson $r > 0.94$},
+with a range of 0.942 (TSLA) to 0.985 (QQQ). $R^2$ ranges from 0.826 (NVDA)
+to 0.969 (QQQ). This universal pattern transfer is notable given that none of
+these 20 tickers appear anywhere in the training data.
+
+\begin{table*}[!t]
+\caption{Cross-Asset Generalization Results Across 20 Tickers (6 Sectors)}
+\label{tab:20tickers}
+\centering
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{@{}llccccc@{}}
+\toprule
+\textbf{Ticker} & \textbf{Sector} & $R^2$ & \textbf{Pearson} $r$
+    & \textbf{Dir.\ Acc.} & \textbf{Signed Bias} & \textbf{MAE} \\
+\midrule
+AAPL  & Technology    & 0.904 & 0.977 & 0.565 & $-$0.0144 & 0.0241 \\
+MSFT  & Technology    & 0.943 & 0.973 & 0.538 & $+$0.0004 & 0.0130 \\
+GOOGL & Technology    & 0.880 & 0.954 & 0.458 & $-$0.0147 & 0.0214 \\
+META  & Technology    & 0.908 & 0.956 & 0.488 & $+$0.0028 & 0.0235 \\
+NVDA  & Technology    & 0.826 & 0.974 & 0.495 & $-$0.0421 & 0.0452 \\
+TSLA  & Technology    & 0.853 & 0.942 & 0.485 & $-$0.0191 & 0.0514 \\
+\midrule
+JPM   & Financial     & 0.941 & 0.975 & 0.522 & $-$0.0049 & 0.0142 \\
+GS    & Financial     & 0.959 & 0.982 & 0.522 & $-$0.0048 & 0.0147 \\
+BAC   & Financial     & 0.940 & 0.977 & 0.458 & $-$0.0094 & 0.0168 \\
+\midrule
+XOM   & Energy        & 0.922 & 0.970 & 0.528 & $-$0.0092 & 0.0154 \\
+CVX   & Energy        & 0.935 & 0.973 & 0.518 & $-$0.0070 & 0.0152 \\
+\midrule
+JNJ   & Healthcare    & 0.911 & 0.957 & 0.472 & $-$0.0045 & 0.0111 \\
+UNH   & Healthcare    & 0.889 & 0.947 & 0.429 & $-$0.0103 & 0.0413 \\
+\midrule
+WMT   & Consumer      & 0.910 & 0.963 & 0.518 & $-$0.0104 & 0.0162 \\
+COST  & Consumer      & 0.934 & 0.967 & 0.502 & $-$0.0007 & 0.0099 \\
+PG    & Consumer      & 0.907 & 0.959 & 0.515 & $+$0.0052 & 0.0105 \\
+\midrule
+QQQ   & ETF           & 0.969 & 0.985 & 0.528 & $-$0.0001 & 0.0088 \\
+VTI   & ETF           & 0.940 & 0.982 & 0.535 & $+$0.0066 & 0.0108 \\
+EEM   & ETF           & 0.953 & 0.984 & 0.472 & $-$0.0095 & 0.0132 \\
+EFA   & ETF           & 0.940 & 0.977 & 0.495 & $-$0.0071 & 0.0108 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Two structural patterns emerge. First, the model systematically underpredicts
+high-volatility individual stocks: NVDA shows the largest negative bias
+($-4.21\%$), followed by TSLA ($-1.91\%$) and AAPL ($-1.44\%$). This is
+attributable to SPY-calibrated magnitude weights---the model was trained on
+SPY's~$\sim$15\% annualized volatility and its tree-based split thresholds
+cannot extrapolate to the 40--60\% range of NVDA and TSLA. Second,
+broad-market ETFs show substantially lower absolute bias
+($|\bar{b}|_{\text{ETF}} = 0.0058$) versus individual stocks
+($|\bar{b}|_{\text{stocks}} = 0.0100$), confirming that ETFs remain within the
+training distribution while high-volatility individual stocks exceed it.
+
+\subsection{Hypothesis Testing}
+\label{sec:hyp}
+
+We formalize the generalization analysis through five hypothesis tests conducted
+on an initial four-ticker out-of-sample set (AAPL, TSLA, NVDA, VTI).
+
+\subsubsection{H1: Statistical Significance of $R^2$ (F-test)}
+
+For each out-of-sample ticker, we test $H_0: R^2 = 0$ against $H_1: R^2 > 0$
+via the F-statistic:
+\begin{equation}
+F = \frac{R^2 / k}{(1 - R^2)/(n - k - 1)},
+\label{eq:ftest}
+\end{equation}
+where $k = 7$ features and $n \approx 300$ observations. All four tickers
+reject $H_0$ at $p < 10^{-6}$ (Table~\ref{tab:hyp}), confirming that the
+model carries statistically significant predictive power even on assets it
+never encountered during training.
+
+\subsubsection{H2: Bounded Generalization Gap (Two-Sample $t$-test)}
+
+We compare relative absolute errors $|\hat{\sigma}_t - \sigma_t|/\sigma_t$
+between SPY (in-sample) and the four OOS tickers. The OOS mean absolute
+percentage error of 7.67\% exceeds the SPY MAPE of 5.13\% by a gap of 49.5\%
+($t = 5.658$, $p < 0.001$), confirming statistically significant but bounded
+degradation that falls well below the 100\% threshold for catastrophic transfer
+failure.
+
+\subsubsection{H3: Meese-Rogoff Analog and Underprediction Consistency}
+
+Naive persistence ($\hat{\sigma}_{t-1}$) structurally outperforms XGBoost on
+raw MSE for all out-of-sample tickers---a direct analog to the Meese-Rogoff
+finding \cite{meese1983}. AAPL, TSLA, and NVDA all exhibit systematic
+negative signed bias (Table~\ref{tab:hyp}), confirming that this is a
+deterministic calibration artifact rather than random noise.
+
+\subsubsection{H4: Systematic Bias (One-Sample $t$-test)}
+
+One-sample $t$-tests on signed prediction errors reject zero-bias for all four
+tickers ($p < 0.001$). Signed biases range from $-4.21\%$ (NVDA) to $+0.66\%$
+(VTI). The lone positive bias for VTI (a broad-market ETF with volatility
+profile similar to SPY) is consistent with the SPY-calibration interpretation:
+VTI is the only tested ticker whose volatility regime overlaps the training
+distribution.
+
+\subsubsection{H5: Pearson Correlation Significance}
+
+Pearson $r$ between predicted and actual realized volatility ranges from 0.9425
+(TSLA) to 0.9822 (VTI), with all four tickers achieving $p < 10^{-100}$,
+confirming that the high correlations observed in Table~\ref{tab:20tickers}
+are not an artifact of small samples.
+
+\begin{table}[!t]
+\caption{Hypothesis Test Summary (AAPL, TSLA, NVDA, VTI)}
+\label{tab:hyp}
+\centering
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+\textbf{Ticker} & $R^2$ & $F$-stat & $p$ (H1) & $r$ & Bias & $t$ (H4)\\
+\midrule
+AAPL & 0.904 & 394.4 & $<0.001$ & 0.977 & $-$0.014 & $-$5.73 \\
+TSLA & 0.853 & 243.8 & $<0.001$ & 0.943 & $-$0.019 & $-$4.17 \\
+NVDA & 0.826 & 199.1 & $<0.001$ & 0.974 & $-$0.042 & $-$14.0 \\
+VTI  & 0.940 & 657.7 & $<0.001$ & 0.982 & $+$0.007 & $+$4.88 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Directional Accuracy and Binomial Significance}
+\label{sec:binom}
+
+Table~\ref{tab:binom} reports directional accuracy and one-sided binomial
+$p$-values ($H_0$: $p_{\text{correct}} = 0.5$, $H_1$: $p_{\text{correct}} > 0.5$)
+for SPY and the four OOS tickers.
+
+\begin{table}[!t]
+\caption{Directional Accuracy and Binomial Test ($H_1$: acc $> 0.5$)}
+\label{tab:binom}
+\centering
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+\textbf{Ticker} & $n$ & \textbf{Correct} & \textbf{Acc.}
+    & \textbf{Naive} & $p$-binom \\
+\midrule
+SPY   & 301 & 161 & 0.535 & 0.485 & 0.1245       \\
+AAPL  & 301 & 170 & 0.565 & 0.585 & 0.0142$^{*}$ \\
+TSLA  & 301 & 146 & 0.485 & 0.515 & 0.7178       \\
+NVDA  & 301 & 149 & 0.495 & 0.565 & 0.5911       \\
+VTI   & 301 & 161 & 0.535 & 0.495 & 0.1245       \\
+\midrule
+\textbf{Pooled} & \textbf{1505} & \textbf{787} & \textbf{0.523}
+    & --- & \textbf{0.0398}$^{*}$ \\
+\bottomrule
+\multicolumn{6}{l}{$^{*}p < 0.05$}
+\end{tabular}
+\end{table}
+
+Individually, only AAPL reaches statistical significance ($p = 0.014$). SPY
+and VTI show directional accuracy of 53.5\% but fail to reach $p < 0.05$
+at $n = 301$ observations---a power limitation that would require $n \geq 500$
+for 5\% significance at this effect size. The high-volatility tickers TSLA
+(48.5\%) and NVDA (49.5\%) fall below chance, indicating that the model's
+directional signal fails entirely in momentum-driven high-volatility regimes
+where naive persistence itself is the stronger predictor.
+
+The pooled binomial test across $n = 1505$ observations yields accuracy $52.3\%$
+and $p = 0.040$, confirming that XGBoost carries genuine but small directional
+information in aggregate. This result is consistent with the Meese-Rogoff
+analog: the model provides statistically detectable signal but cannot
+systematically overcome the naive persistence baseline on individual tickers.
+
+\subsection{Sector-Level Aggregation and Feature Importance}
+
+Table~\ref{tab:sector} aggregates the 20-ticker results by sector.
+Broad-market ETFs achieve the strongest performance across all metrics
+($\bar{R}^2 = 0.951$, mean $|b| = 0.25\%$), consistent with their
+proximity to the SPY training distribution. Technology stocks show the
+weakest $\bar{R}^2 = 0.886$ and highest mean absolute bias of 1.45\%,
+driven by the high-volatility outliers NVDA and TSLA. Financial, energy,
+and consumer sectors occupy a consistent mid-tier with
+$\bar{R}^2 \in [0.917, 0.947]$ and absolute bias below 0.85\%,
+suggesting that moderate-volatility equities lie within the effective
+generalization range of the SPY-calibrated model.
+
+\begin{table}[!t]
+\caption{Sector-Level Aggregation of Cross-Asset Results (20 Tickers)}
+\label{tab:sector}
+\centering
+\renewcommand{\arraystretch}{1.3}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+\textbf{Sector} & $n$ & $\bar{R}^2$ & $\bar{r}$ &
+    $\overline{\text{DirAcc}}$ & $|\bar{b}|$ \\
+\midrule
+Technology  & 6 & 0.886 & 0.963 & 0.505 & 0.0145 \\
+Financial   & 3 & 0.947 & 0.978 & 0.501 & 0.0064 \\
+Energy      & 2 & 0.929 & 0.972 & 0.523 & 0.0081 \\
+Healthcare  & 2 & 0.900 & 0.952 & 0.451 & 0.0074 \\
+Consumer    & 3 & 0.917 & 0.963 & 0.512 & 0.0020 \\
+ETF         & 4 & 0.951 & 0.982 & 0.508 & 0.0025 \\
+\midrule
+\textbf{Overall} & \textbf{20} & \textbf{0.923} & \textbf{0.969}
+    & \textbf{0.502} & \textbf{0.0072} \\
+\bottomrule
+\multicolumn{6}{l}{\footnotesize $|\bar{b}|$ = mean absolute signed bias.}
+\end{tabular}
+\end{table}
+
+Feature importance analysis reveals that \texttt{Lag\_Vol\_1} dominates
+the model's gain metric, accounting for 96.59\% of total importance.
+The remaining six features collectively contribute 3.41\%, with
+\texttt{Lag\_Vol\_5} (1.03\%) and \texttt{SMA\_50} (0.99\%) providing
+the largest shares within this residual (Table~\ref{tab:importance}).
+This extreme concentration is consistent with the strong autocorrelation
+of realized volatility \cite{andersen2003} and explains why the model
+generalizes across assets: volatility autocorrelation is universal, so a
+model that primarily exploits $\hat{\sigma}_{t-1}$ to predict
+$\hat{\sigma}_t$ is implicitly learning a feature that transfers without
+asset-specific calibration.
+
+\begin{table}[!t]
+\caption{XGBoost Feature Importance (Gain Metric, SPY Training)}
+\label{tab:importance}
+\centering
+\renewcommand{\arraystretch}{1.3}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+\textbf{Feature} & \textbf{Gain} & \textbf{Cumulative} \\
+\midrule
+Lag\_Vol\_1   & 0.9659 & 96.59\% \\
+Lag\_Vol\_5   & 0.0103 & 97.62\% \\
+SMA\_50       & 0.0099 & 98.61\% \\
+Momentum\_200 & 0.0049 & 99.10\% \\
+Momentum\_50  & 0.0040 & 99.50\% \\
+SMA\_200      & 0.0025 & 99.75\% \\
+RSI\_14       & 0.0025 & 100.00\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ──────────────────────────────────────────────────────────
+\section{Discussion}
+\label{sec:discussion}
+% ──────────────────────────────────────────────────────────
+
+\subsection{Pattern vs.\ Magnitude Decomposition}
+
+Our central finding decomposes into two orthogonal transfer components. The
+\textit{pattern component}, measured by Pearson $r > 0.94$ universally,
+confirms that volatility autocorrelation is a structural feature of equity
+markets that a gradient-boosted model trained on one liquid index can learn
+and export. This is consistent with the rough volatility literature
+\cite{gatheral2018}, which identifies a common scaling structure across
+asset classes.
+
+The \textit{magnitude component}, measured by signed bias, reveals a
+systematic SPY-calibration effect. The model's magnitude output is implicitly
+anchored to SPY's~$\sim$15\% annualized volatility regime. Tickers with
+structurally higher volatility (NVDA, TSLA) fall outside the range of the
+model's training-time leaf values, resulting in systematic underprediction.
+The resolution of this failure mode---incorporating implied volatility from
+options markets as an additional feature---is a natural extension for future
+work.
+
+\subsection{Implications for Practical Risk Systems}
+
+The model is well-suited for relative volatility ranking, volatility regime
+classification, and cross-sectional risk sorting---applications where pattern
+fidelity matters more than magnitude precision. For absolute volatility
+estimation of high-volatility individual stocks, a calibration layer is
+required. The ETF results (mean $|b| = 0.58\%$) suggest that broad-market
+ETFs within the SPY volatility regime can be forecasted with near-in-sample
+accuracy without any such adjustment, making the current model directly
+deployable for ETF risk systems.
+
+\subsection{Limitations}
+
+Several limitations warrant acknowledgment. First, the dominant input
+feature \texttt{Lag\_Vol\_1} $= \hat{\sigma}_{t-1}$ shares 20 of 21
+overlapping days with the target $\hat{\sigma}_t$ by construction of the
+rolling window. This creates a structural advantage over GARCH(1,1), which
+forecasts genuinely one-step-ahead conditional variance with no such overlap.
+The GARCH comparison should therefore be interpreted as a benchmark of
+predictive accuracy on the realized-volatility task rather than a strict
+one-step-ahead forecast competition. Second, the training window
+(2018--2023) spans two structurally distinct regimes: the pre-COVID bull
+market and the COVID-19 volatility shock. Performance on regimes absent from
+training is unknown. Third, the feature set excludes option-implied
+volatility (VIX), which would likely reduce underprediction bias by providing
+a forward-looking magnitude anchor. Fourth, directional accuracy of 52.3\%,
+while statistically significant, is economically insufficient for profitable
+systematic trading after transaction costs. Fifth, walk-forward
+hyperparameters are fixed across folds; adaptive re-tuning per fold may
+improve performance.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Conclusion}
+\label{sec:conclusion}
+% ─────────────────────────────────────────────────────────────────────────────
+
+We have demonstrated that an XGBoost model trained exclusively on SPY transfers
+volatility pattern dynamics to 20 out-of-sample equities across six sectors
+with Pearson $r > 0.94$ universally, while outperforming GARCH(1,1) by 65.8\%
+on MAE and achieving walk-forward $R^2 = 0.9492$. Formal hypothesis testing
+confirms that this generalization is statistically significant ($p < 10^{-6}$)
+but accompanied by systematic underprediction bias of $-1.4\%$ to $-4.2\%$
+for high-volatility stocks. Directional accuracy is real (52.3\% pooled,
+$p = 0.040$) but modest, consistent with the Meese-Rogoff analog for
+autocorrelated financial series.
+
+The principal takeaway is that \textit{volatility autocorrelation is a
+universal equity market feature transferable via gradient boosting, but the
+magnitude of that autocorrelation is ticker-specific and requires local
+calibration for high-volatility assets}. Incorporating implied volatility
+features and per-ticker fine-tuning are the most promising directions for
+resolving the magnitude transfer gap.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\begin{thebibliography}{00}
+% ─────────────────────────────────────────────────────────────────────────────
+
+\bibitem{engle1982}
+R.~F. Engle, ``Autoregressive conditional heteroscedasticity with estimates
+of the variance of United Kingdom inflation,'' \textit{Econometrica},
+vol.~50, no.~4, pp.~987--1007, 1982.
+
+\bibitem{bollerslev1986}
+T.~Bollerslev, ``Generalized autoregressive conditional heteroskedasticity,''
+\textit{Journal of Econometrics}, vol.~31, no.~3, pp.~307--327, 1986.
+
+\bibitem{chen2016}
+T.~Chen and C.~Guestrin, ``XGBoost: A scalable tree boosting system,''
+in \textit{Proc.\ 22nd ACM SIGKDD Int.\ Conf.\ Knowl.\ Discovery Data
+Mining}, San Francisco, CA, USA, 2016, pp.~785--794.
+
+\bibitem{andersen1998}
+T.~G. Andersen and T.~Bollerslev, ``Answering the skeptics: Yes, standard
+volatility models do provide accurate forecasts,''
+\textit{International Economic Review}, vol.~39, no.~4, pp.~885--905, 1998.
+
+\bibitem{andersen2003}
+T.~G. Andersen, T.~Bollerslev, F.~X. Diebold, and P.~Labys,
+``Modeling and forecasting realized volatility,''
+\textit{Econometrica}, vol.~71, no.~2, pp.~579--625, 2003.
+
+\bibitem{meese1983}
+R.~A. Meese and K.~Rogoff, ``Empirical exchange rate models of the seventies:
+Do they fit out of sample?'' \textit{Journal of International Economics},
+vol.~14, no.~1--2, pp.~3--24, 1983.
+
+\bibitem{corsi2009}
+F.~Corsi, ``A simple approximate long-memory model of realized volatility,''
+\textit{Journal of Financial Econometrics}, vol.~7, no.~2,
+pp.~174--196, 2009.
+
+\bibitem{poon2003}
+S.-H. Poon and C.~W.~J. Granger, ``Forecasting volatility in financial
+markets: A review,'' \textit{Journal of Economic Literature}, vol.~41,
+no.~2, pp.~478--539, 2003.
+
+\bibitem{christensen2023}
+K.~Christensen, M.~Siggaard, and B.~Veliyev,
+``A machine learning approach to volatility forecasting,''
+\textit{Journal of Financial Econometrics}, vol.~21, no.~5,
+pp.~1680--1727, 2023.
+
+\bibitem{gu2020}
+S.~Gu, B.~Kelly, and D.~Xiu, ``Empirical asset pricing via machine
+learning,'' \textit{Review of Financial Studies}, vol.~33, no.~5,
+pp.~2223--2273, 2020.
+
+\bibitem{hochreiter1997}
+S.~Hochreiter and J.~Schmidhuber, ``Long short-term memory,''
+\textit{Neural Computation}, vol.~9, no.~8, pp.~1735--1780, 1997.
+
+\bibitem{fischer2018}
+T.~Fischer and C.~Krauss, ``Deep learning with long short-term memory
+networks for financial market predictions,''
+\textit{European Journal of Operational Research}, vol.~270, no.~2,
+pp.~654--669, 2018.
+
+\bibitem{gatheral2018}
+J.~Gatheral, T.~Jaisson, and M.~Rosenbaum, ``Volatility is rough,''
+\textit{Quantitative Finance}, vol.~18, no.~6, pp.~933--949, 2018.
+
+\end{thebibliography}
+
+\end{document}
