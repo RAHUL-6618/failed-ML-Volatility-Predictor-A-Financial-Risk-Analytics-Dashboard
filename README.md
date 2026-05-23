@@ -1,4 +1,4 @@
-# ML Volatility Predictor: A Financial Risk Analytics Dashboard
+# Failed_ML Volatility Predictor: A Financial Risk Analytics Dashboard
 
 
 [![Python](https://img.shields.io/badge/Python-3.8%2B-blue?style=flat-square)](https://python.org)
