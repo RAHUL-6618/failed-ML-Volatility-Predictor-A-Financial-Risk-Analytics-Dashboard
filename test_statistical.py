@@ -1,0 +1,180 @@
+import numpy as np
+import pandas as pd
+import pytest
+from arch import arch_model
+
+from volmodels import *
+
+
+# ── helpers ────────────────────────────────────────────────────────────────────
+
+def garch_returns(n=1500, seed=1):
+    # simulated GARCH(1,1) returns in %, so we know vol clusters
+    np.random.seed(seed)
+    sigma = np.zeros(n)
+    r = np.zeros(n)
+    sigma[0] = 1.0
+    for i in range(1, n):
+        sigma[i] = np.sqrt(0.05 + 0.08 * r[i-1]**2 + 0.88 * sigma[i-1]**2)
+        r[i] = sigma[i] * np.random.randn()
+    dates = pd.date_range(end="2024-01-01", periods=n, freq="B")
+    return pd.Series(r, index=dates)
+
+
+# ── target and naive forecast ──────────────────────────────────────────────────
+
+class TestRealizedVol:
+
+    def setup_method(self):
+        self.r = garch_returns(300)
+
+    def test_forward_rv_uses_next_21_days(self):
+        # row t must be built from t+1 ... t+21, not including t
+        fwd = forward_rv(self.r)
+        t = 50
+        manual = np.sqrt((self.r.iloc[t+1:t+22] ** 2).sum() * 252 / 21) / 100
+        assert abs(fwd.iloc[t] - manual) < 1e-12
+
+    def test_forward_rv_nan_at_end(self):
+        # last 21 rows don't have a full future window
+        fwd = forward_rv(self.r)
+        assert fwd.iloc[-21:].isnull().all()
+        assert fwd.iloc[-22:-21].notnull().all()
+
+    def test_trailing_rv_uses_past_21_days(self):
+        tr = trailing_rv(self.r)
+        t = 50
+        manual = np.sqrt((self.r.iloc[t-20:t+1] ** 2).sum() * 252 / 21) / 100
+        assert abs(tr.iloc[t] - manual) < 1e-12
+
+    def test_trailing_today_is_forward_21_days_ago(self):
+        # same window, just labelled at different ends
+        tr = trailing_rv(self.r)
+        fwd = forward_rv(self.r)
+        assert abs(tr.iloc[100] - fwd.iloc[79]) < 1e-12
+
+
+# ── EWMA ───────────────────────────────────────────────────────────────────────
+
+class TestEWMA:
+
+    def test_recursion(self):
+        r = garch_returns(200)
+        e = ewma_vol(r, lam=0.94)
+        var = (e * 100) ** 2 / 252
+        # forecast at t = 0.94 * forecast at t-1 + 0.06 * r_t^2
+        t = 120
+        assert abs(var.iloc[t] - (0.94 * var.iloc[t-1] + 0.06 * r.iloc[t] ** 2)) < 1e-9
+
+    def test_no_future_info(self):
+        # changing tomorrow's return can't change today's forecast
+        r = garch_returns(200)
+        r2 = r.copy()
+        r2.iloc[150] = 25.0
+        assert ewma_vol(r).iloc[149] == ewma_vol(r2).iloc[149]
+        assert ewma_vol(r).iloc[150] != ewma_vol(r2).iloc[150]
+
+
+# ── GARCH ──────────────────────────────────────────────────────────────────────
+
+class TestGARCH:
+
+    def setup_method(self):
+        self.r = garch_returns(1500)
+        self.start = self.r.index[1200]
+
+    def test_no_look_ahead(self):
+        # forecast from the rolling function must match a model that never saw data after that day
+        fc = garch_forecast(self.r, self.start, kind='gjr')
+        day = self.r.index[1230]   # inside the 2nd refit block
+
+        # params from the 2nd block were fit on data before index 1221
+        fit = arch_model(self.r.iloc[:1221], mean='Constant', vol='GARCH', p=1, o=1, q=1, dist='t').fit(disp='off')
+        f = arch_model(self.r.loc[:day], mean='Constant', vol='GARCH', p=1, o=1, q=1, dist='t') \
+            .fix(fit.params).forecast(horizon=21, reindex=False)
+        manual = np.sqrt(f.variance.iloc[-1].sum() * 252 / 21) / 100
+
+        assert abs(fc.loc[day, 'vol'] - manual) < 1e-8
+
+    def test_output_covers_test_period(self):
+        fc = garch_forecast(self.r, self.start)
+        assert fc.index[0] == self.start
+        assert fc.index[-1] == self.r.index[-1]
+        assert fc['vol'].notnull().all()
+
+    def test_quantiles_are_left_tail(self):
+        fc = garch_forecast(self.r, self.start, dist='skewt')
+        assert (fc['q01'] < fc['q05']).all()
+        assert (fc['q05'] < 0).all()
+
+    def test_bad_kind(self):
+        with pytest.raises(ValueError):
+            garch_forecast(self.r, self.start, kind='egarch')
+
+
+# ── HAR ────────────────────────────────────────────────────────────────────────
+
+class TestHAR:
+
+    def test_no_look_ahead(self):
+        # wiping out everything after the first test day can't change that day's forecast
+        r = garch_returns(1000)
+        start = r.index[800]
+        full, _ = har_forecast(r, start)
+
+        cut = r.copy()
+        cut.iloc[801:] = cut.iloc[801:] * 10
+        cut_fc, _ = har_forecast(cut, start)
+        assert abs(full.iloc[0] - cut_fc.iloc[0]) < 1e-12
+
+    def test_positive(self):
+        r = garch_returns(1000)
+        fc, _ = har_forecast(r, r.index[800])
+        assert (fc > 0).all()
+
+
+# ── losses and tests ───────────────────────────────────────────────────────────
+
+class TestLosses:
+
+    def test_qlike_zero_when_perfect(self):
+        a = pd.Series([0.1, 0.2, 0.3])
+        assert np.allclose(qlike(a, a), 0)
+
+    def test_qlike_punishes_under_more_than_over(self):
+        # QLIKE is asymmetric: underpredicting vol is worse
+        a = pd.Series([0.2])
+        assert qlike(a, a * 0.5).iloc[0] > qlike(a, a * 1.5).iloc[0]
+
+    def test_dm_sign(self):
+        np.random.seed(0)
+        good = pd.Series(np.random.rand(500) * 0.1)
+        bad = good + 0.5
+        stat, p = dm_test(good, bad)
+        assert stat < 0 and p < 0.01
+
+    def test_mz_perfect_forecast(self):
+        np.random.seed(0)
+        p = pd.Series(np.random.rand(500) * 0.3 + 0.1)
+        a, b, r2, pval = mincer_zarnowitz(p, p)
+        assert abs(a) < 1e-10 and abs(b - 1) < 1e-10
+
+
+class TestVaRBacktests:
+
+    def test_kupiec_exact_rate_passes(self):
+        hits = pd.Series([1] * 10 + [0] * 990).astype(bool)
+        lr, p = kupiec(hits, 0.01)
+        assert lr < 1e-8 and p > 0.99
+
+    def test_kupiec_too_many_fails(self):
+        hits = pd.Series([1] * 40 + [0] * 960).astype(bool)
+        lr, p = kupiec(hits, 0.01)
+        assert p < 0.001
+
+    def test_christoffersen_catches_clusters(self):
+        # same number of breaches, all in a row vs spread out
+        clustered = pd.Series([0] * 500 + [1] * 10 + [0] * 490).astype(bool)
+        spread = pd.Series(([1] + [0] * 99) * 10).astype(bool)
+        assert christoffersen(clustered)[1] < 0.01
+        assert christoffersen(spread)[1] > 0.05
