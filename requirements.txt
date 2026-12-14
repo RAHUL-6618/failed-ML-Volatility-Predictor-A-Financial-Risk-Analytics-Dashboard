@@ -11,3 +11,4 @@ arch
 statsmodels
 scipy
 pytest
+numba

@@ -4,6 +4,13 @@
 Predicts how volatile a stock will be (next day and next 21 trading days) and uses that for 1 day VaR.
 I built my own model, RA-GARCH, and tested it out of sample against the standard models on SPY, AAPL, MSFT, JPM and XOM.
 
+Main result, on a 2023-2026 holdout that wasn't used to pick the model (pooled across 5 tickers, Diebold-Mariano p < 0.05):
+
+| Horizon | Standard models RA-GARCH beats |
+|---|---|
+| 1 day | Naive, EWMA, GARCH, GJR (all 4) |
+| 21 days | Naive, EWMA. Tied with GARCH and HAR, loses to GJR |
+
 ---
 
 ## Why I rebuilt this
@@ -155,17 +162,66 @@ All 5 tickers, 95% and 99% (10 tests each):
 
 ---
 
-## Things I tried that didn't make it
+## Model search + holdout test
 
-- range without overnight gaps: SPY 21d QLIKE 0.508, much worse
-- 3 other ways to estimate the multi day persistence (ratio of means, variance targeting, picking phi to minimise in-sample 21 day loss). None beat GJR at 21 days, so I kept the simplest version instead of tuning on the test set
+I tried 8 versions of my own models to find one that beats the standard ones. Trying lots of models on the same data and keeping the winner is how you fool yourself, so I split the test period:
+- 2018-2022: development, used to pick the model
+- 2023-2026: holdout, used once at the end for the chosen model only
+
+Losses are averaged across all 5 tickers each day before the DM test. With 21 day overlapping targets a single ticker has only ~60 independent months, pooling gives more power.
+
+**Development 2018-2022, pooled 21d QLIKE** (p-values vs each standard model, negative = the standard model was better)
+
+| Model | QLIKE | vs Naive | vs EWMA | vs GARCH | vs GJR | vs HAR |
+|---|---|---|---|---|---|---|
+| GJR (standard) | 0.376 | | | | | |
+| **RA-GARCH** | 0.382 | 0.001 | 0.029 | 0.78 | -0.49 | 0.25 |
+| Combo RA-GARCH + HAR-RNG | 0.383 | <0.001 | 0.010 | 0.76 | -0.70 | 0.13 |
+| GARCH (standard) | 0.386 | | | | | |
+| RA-CGARCH (2 component) | 0.425 | <0.001 | 0.005 | -0.21 | -0.23 | 0.65 |
+| HAR-RNG (QLIKE fit) | 0.425 | 0.005 | 0.009 | -0.28 | -0.33 | 0.15 |
+| RA-GARCH (21d loss fit) | 0.426 | 0.003 | 0.006 | -0.20 | -0.26 | 0.47 |
+| log HAR-RNG | 0.430 | 0.006 | 0.009 | -0.24 | -0.30 | 0.32 |
+| HAR (standard) | 0.442 | | | | | |
+| LHAR-RNG (QLIKE fit) | 0.457 | 0.016 | 0.059 | -0.02 | -0.07 | -0.44 |
+| HAR-RNG | 0.457 | 0.086 | 0.098 | -0.17 | -0.22 | -0.24 |
+| EWMA (standard) | 0.541 | | | | | |
+| Naive (standard) | 0.568 | | | | | |
+
+What the candidates are:
+- **HAR-RNG**: HAR but on range variance instead of squared returns, fitted by OLS, OLS in logs, or by minimising QLIKE directly. LHAR adds down-day leverage terms
+- **RA-GARCH (21d loss fit)**: same model but params chosen to minimise the 21 day loss instead of max likelihood. Overfit, worse
+- **RA-CGARCH**: 2 component version (fast + slow vol). Slow part ended up near a random walk, worse
+- **Combo**: average of RA-GARCH and HAR-RNG
+
+RA-GARCH was the best of mine on dev, so that's the one that went to the holdout.
+
+**Holdout 2023-2026, RA-GARCH vs standard models, pooled across 5 tickers**
+
+| Horizon | Standard model | Theirs | RA-GARCH | DM | p-value | Beaten? |
+|---|---|---|---|---|---|---|
+| 1 day | Naive | 1.715 | 1.589 | -4.82 | <0.001 | yes |
+| 1 day | EWMA | 1.658 | 1.589 | -3.55 | <0.001 | yes |
+| 1 day | GARCH | 1.626 | 1.589 | -3.07 | 0.002 | yes |
+| 1 day | GJR | 1.612 | 1.589 | -2.53 | 0.012 | yes |
+| 21 days | Naive | 0.330 | 0.233 | -2.87 | 0.004 | yes |
+| 21 days | EWMA | 0.286 | 0.233 | -2.08 | 0.038 | yes |
+| 21 days | GARCH | 0.227 | 0.233 | 0.75 | 0.45 | tie |
+| 21 days | HAR | 0.235 | 0.233 | -0.12 | 0.90 | tie |
+| 21 days | GJR | 0.220 | 0.233 | 2.34 | 0.019 | no, GJR better |
+
+- 1 day: beats all 4 standard models, and it did on the dev period too (pooled p 0.011 vs GJR), so it's not a one off
+- 21 days: beats Naive and EWMA, ties GARCH and HAR. GJR is significantly better at this horizon
+- none of the 8 versions I tried beat GARCH, GJR or HAR at 21 days, even on the dev period
+
+Also tried earlier: range without overnight gaps (SPY 21d QLIKE 0.508, much worse), and 3 other ways to estimate the multi day persistence. None helped.
 
 ---
 
 ## Limitations
 
 - In-sample log likelihood on SPY is slightly lower than GJR skewed-t (-5241.6 vs -5237.0), RA uses a symmetric t. The out of sample 1 day result goes the other way
-- phi hits the 0.999 cap on SPY, so 21 day forecasts mean revert too slowly. A two component version (short and long run vol) is the obvious next step
+- phi hits the 0.999 cap on SPY, so 21 day forecasts mean revert too slowly. The 2 component version didn't fix it
 - 99% VaR went to -28% in March 2020 when the worst day was -12%, overreacts after crashes like GJR does
 - Realized vol target is from close to close returns. Intraday data would give a cleaner target
 - FOMC and earnings days aren't modelled
@@ -176,6 +232,8 @@ All 5 tickers, 95% and 99% (10 tests each):
 
 - `Statistical_Vol.ipynb` - full analysis
 - `volmodels.py` - RA-GARCH, the standard models, rolling backtest, loss functions and stat tests
+- `model_search.py` - every model I tried, dev / holdout split, writes `results/`
+- `results/` - model search and holdout tables
 - `test_statistical.py` - 25 tests incl. look-ahead checks, MLE recovering known params on simulated data
 - `Project_3.ipynb`, `test.py`, `test_project_3.py`, `volatility_model.joblib` - old XGBoost version
 
@@ -187,12 +245,13 @@ All 5 tickers, 95% and 99% (10 tests each):
 pip install -r requirements.txt
 jupyter notebook Statistical_Vol.ipynb
 pytest test_statistical.py -v
+python model_search.py      # ~3 min
 ```
 
 ---
 
 ## Stack
 
-Python, Pandas, NumPy, SciPy, arch, statsmodels, Matplotlib, yfinance
+Python, Pandas, NumPy, SciPy, arch, statsmodels, numba, Matplotlib, yfinance
 
 Papers used: Bollerslev 1986, Glosten-Jagannathan-Runkle 1993, Garman-Klass 1980, Hansen 1994, Barone-Adesi et al. 1999 (FHS), Corsi 2009, Patton 2011, Diebold-Mariano 1995, Kupiec 1995, Christoffersen 1998
