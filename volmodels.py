@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 import statsmodels.api as sm
 from arch import arch_model
-from scipy import stats
+from scipy import stats, signal, special, optimize
 
 
 H = 21  # forecast horizon, trading days
@@ -177,3 +177,103 @@ def christoffersen(breaches):
 
     lr = -2 * (ll(pi, n00 + n10, n01 + n11) - ll(pi0, n00, n01) - ll(pi1, n10, n11))
     return lr, 1 - stats.chi2.cdf(lr, 1)
+
+
+# ---- my model: Range-Asymmetric GARCH (RA-GARCH) ----
+#
+# var_t+1 = omega + beta * var_t + alpha * e_t^2 * [e_t < 0] + delta * GK_t
+#
+# - only down days feed the return shock (GJR fit on SPY gave alpha ~ 0, so up days add nothing)
+# - GK_t is a range variance: overnight gap^2 + Garman-Klass from today's open/high/low/close,
+#   a much less noisy read of today's vol than one squared close-to-close return
+#   (overnight gaps are ~40% of SPY's variance so they have to be in there)
+# - fit by my own MLE with Student-t errors, VaR from the model's own past residuals (FHS)
+
+def garman_klass(o, hi, lo, c):
+    # open to close range variance in %^2, same units as the returns
+    gk = 0.5 * np.log(hi / lo) ** 2 - (2 * np.log(2) - 1) * np.log(c / o) ** 2
+    return gk * 1e4
+
+
+def range_var(o, hi, lo, c):
+    # overnight gap^2 + Garman-Klass, close to close variance from the full OHLC
+    overnight = (np.log(o / c.shift(1)) * 100) ** 2
+    return (overnight + garman_klass(o, hi, lo, c)).dropna()
+
+
+def ra_filter(params, e, rng):
+    # returns var with len(e) + 1 rows: var[t] is the variance of day t given info up to t-1,
+    # var[-1] is the forecast for the day after the data ends
+    omega, alpha, beta, delta = params
+    x = alpha * e ** 2 * (e < 0) + delta * rng
+    u = omega + x
+    var = np.empty(len(e) + 1)
+    var[0] = e.var()
+    # var[t] = beta * var[t-1] + u[t-1], a linear recursion so lfilter does it in C
+    var[1:], _ = signal.lfilter([1], [1, -beta], u, zi=[beta * var[0]])
+    return var
+
+
+def ra_negloglik(theta, r, rng):
+    mu, omega, alpha, beta, delta, nu = theta
+    e = r - mu
+    var = ra_filter((omega, alpha, beta, delta), e, rng)[:-1]
+    if (var <= 0).any():
+        return 1e10
+    # standardized Student-t log likelihood
+    ll = (special.gammaln((nu + 1) / 2) - special.gammaln(nu / 2)
+          - 0.5 * np.log(np.pi * (nu - 2)) - 0.5 * np.log(var)
+          - (nu + 1) / 2 * np.log(1 + e ** 2 / (var * (nu - 2))))
+    return -ll.sum()
+
+
+def ra_fit(r, rng):
+    r = np.asarray(r)
+    rng = np.asarray(rng)
+    x0 = [r.mean(), 0.02, 0.10, 0.85, 0.05, 6.0]
+    bounds = [(-1, 1), (1e-6, 2), (0, 1), (0, 0.999), (0, 2), (2.1, 50)]
+    opt = optimize.minimize(ra_negloglik, x0, args=(r, rng), method='L-BFGS-B', bounds=bounds)
+    mu, omega, alpha, beta, delta, nu = opt.x
+
+    e = r - mu
+    var = ra_filter((omega, alpha, beta, delta), e, rng)[:-1]
+    z = e / np.sqrt(var)
+    # for multi step forecasts we need E[e^2 * 1(e<0)] and E[rng] in terms of var
+    # phi is capped at 0.999, it can hit 1 on some tickers (forecast then barely mean reverts)
+    s_neg = np.mean(e ** 2 * (e < 0) / var)
+    kappa = np.mean(rng / var)
+    phi = min(beta + alpha * s_neg + delta * kappa, 0.999)
+
+    return {'mu': mu, 'omega': omega, 'alpha': alpha, 'beta': beta, 'delta': delta, 'nu': nu,
+            'phi': phi, 'q05': np.quantile(z, 0.05), 'q01': np.quantile(z, 0.01),
+            'loglik': -opt.fun, 'converged': opt.success}
+
+
+def ra_multistep(var1, omega, phi, h=H):
+    # var_t+k = omega + phi * var_t+k-1 for k >= 2, summed over k = 1..h
+    k = np.arange(h)
+    path = omega * (1 - phi ** k) / (1 - phi) + np.outer(var1, phi ** k)
+    return path.sum(axis=1)
+
+
+def ra_forecast(r, rng, start, refit_every=21, h=H):
+    # same rolling setup as garch_forecast: refit every 21 days on data before that day
+    start_i = r.index.get_loc(start)
+    rv = r.values
+    rngv = rng.reindex(r.index).values
+    out = []
+    for i in range(start_i, len(r), refit_every):
+        end_i = min(i + refit_every, len(r))
+        p = ra_fit(rv[:i], rngv[:i])
+        # var[t+1] only uses data up to t, so filtering the whole series is fine
+        var = ra_filter((p['omega'], p['alpha'], p['beta'], p['delta']), rv - p['mu'], rngv)
+        var1 = var[i + 1:end_i + 1]
+        tot = ra_multistep(var1, p['omega'], p['phi'], h)
+        out.append(pd.DataFrame({
+            'vol': np.sqrt(tot * 252 / h) / 100,
+            'var_1d': var1,
+            'q05': p['q05'],
+            'q01': p['q01'],
+            'mu': p['mu'],
+        }, index=r.index[i:end_i]))
+    return pd.concat(out)

@@ -1,8 +1,8 @@
 # Statistical Volatility Predictor
-### GARCH / GJR-GARCH / HAR-RV volatility forecasting
+### My own RA-GARCH model vs GARCH / GJR-GARCH / HAR-RV / EWMA / VIX
 
-Predicts how volatile a stock will be over the next 21 trading days and uses that for 1 day VaR.
-Tested out of sample on SPY, AAPL, MSFT, JPM and XOM.
+Predicts how volatile a stock will be (next day and next 21 trading days) and uses that for 1 day VaR.
+I built my own model, RA-GARCH, and tested it out of sample against the standard models on SPY, AAPL, MSFT, JPM and XOM.
 
 ---
 
@@ -12,8 +12,8 @@ The first version of this repo used XGBoost and got R2 0.95. Looked great, but m
 
 So in this version:
 - target is realized vol over the next 21 days (t+1 to t+21), not the trailing window
-- switched to the models made for vol clustering: EWMA, GARCH(1,1), GJR-GARCH, HAR-RV
-- every model is compared against the naive forecast with a Diebold-Mariano test
+- built my own statistical model and compared it to the standard ones
+- every comparison uses a Diebold-Mariano test, not just "my number is lower"
 
 Old writeup is in `docs/ML_v1_README.md`.
 
@@ -21,14 +21,37 @@ Old writeup is in `docs/ML_v1_README.md`.
 
 ## Data
 
-Yahoo Finance daily prices, 2010 to Dec 2026. VIX pulled too as a benchmark.
+Yahoo Finance daily OHLC, 2010 to Dec 2026. VIX pulled too as a benchmark.
 Test period is Jan 2018 onwards, around 2200 days. Includes COVID, 2022 rate hikes and the 2025 selloff.
 
 SPY returns have excess kurtosis of 12.2 and skew of -0.55. Ljung-Box on squared returns has p of 0, so vol clusters. That's why GARCH.
 
 ---
 
-## Models
+## My model: RA-GARCH (Range-Asymmetric GARCH)
+
+```
+var(t+1) = omega + beta * var(t) + alpha * e(t)^2 * [e(t) < 0] + delta * RNG(t)
+
+RNG(t) = overnight gap^2 + Garman-Klass(open, high, low, close)
+```
+
+Where the idea came from:
+- When I fit GJR-GARCH on SPY, alpha came out ~0 and gamma 0.28. Up days add basically nothing to future vol, only down days do. So my model only lets down days in as return shocks
+- One squared close to close return is a very noisy read of how volatile a day was. The day's high/low range has a lot more info in it, so I added it as a second input
+- First version used only the intraday range and did worse (SPY QLIKE 0.508). Turned out overnight gaps are 41% of SPY's variance, so they had to go into RNG too
+
+How it's built:
+- my own maximum likelihood code with Student-t errors (scipy optimizer), not the arch package
+- the variance recursion runs through `scipy.signal.lfilter` so a full refit takes well under a second
+- multi day forecasts use the persistence implied by the fitted params: phi = beta + alpha * E[down shock] + delta * E[range]
+- VaR uses the empirical quantiles of the model's own past standardized residuals (filtered historical simulation), no distribution assumed
+
+Full sample SPY fit: alpha 0.224, beta 0.746, delta 0.135, nu 6.3.
+
+---
+
+## Models compared
 
 | Model | Details |
 |---|---|
@@ -37,90 +60,123 @@ SPY returns have excess kurtosis of 12.2 and skew of -0.55. Ljung-Box on squared
 | GARCH(1,1) | Student-t errors |
 | GJR-GARCH | extra term for down days, skewed-t errors |
 | HAR-RV | Corsi 2009, regression on daily, weekly, monthly realized variance |
+| RA-GARCH | mine, see above |
 | VIX | benchmark only |
 
-GARCH and HAR get refit every 21 days on an expanding window. Between refits the params stay fixed but the forecast still updates every day. Models never see data after the forecast date, I wrote tests to check this.
-
-GJR fit on full SPY data: gamma 0.28 and alpha basically 0, so almost all the vol reaction comes from down days. Persistence 0.974, a vol shock takes about 26 days to halve.
+All GARCH type models and HAR get refit every 21 days on an expanding window. Between refits the params stay fixed but the forecast still updates every day. No model sees data after the forecast date, there are tests for this.
 
 ---
 
-## Results (SPY, out of sample)
+## Results: next day (SPY)
 
-| Model | QLIKE | DM vs Naive | p-value | MZ beta | Bias |
-|---|---|---|---|---|---|
-| Naive | 0.734 | - | - | 0.46 | -0.002 |
-| EWMA | 0.684 | -1.07 | 0.29 | 0.50 | 0.003 |
-| GARCH(1,1) | 0.433 | -3.45 | 0.001 | 0.60 | 0.019 |
-| GJR-GARCH | 0.422 | -3.20 | 0.001 | 0.57 | 0.026 |
-| HAR-RV | 0.470 | -3.03 | 0.003 | 0.88 | 0.006 |
-| VIX | 0.434 | -2.92 | 0.004 | 0.79 | 0.035 |
+This is the horizon VaR uses. Loss is QLIKE against the next day's squared return.
 
-QLIKE (Patton 2011) is the main loss, lower is better. DM test uses Newey-West errors since the 21 day targets overlap, negative means better than naive. MZ beta comes from regressing actual on forecast, 1 is ideal.
+| Model | QLIKE 1d | RA-GARCH vs this, DM | p-value |
+|---|---|---|---|
+| Naive | 1.067 | -5.05 | <0.001 |
+| EWMA | 1.019 | -4.16 | <0.001 |
+| GARCH(1,1) | 0.927 | -3.46 | <0.001 |
+| GJR-GARCH | 0.913 | -2.06 | 0.039 |
+| RA-GARCH | 0.874 | - | - |
 
-- GJR-GARCH has 42% lower QLIKE than naive
-- GJR and VIX are basically tied (DM p = 0.61), not bad for a model that only uses past returns
-- HAR is the only one that's unbiased (Mincer-Zarnowitz p = 0.59) and has the lowest MSE
+RA-GARCH is the best 1 day forecaster and beats every standard model significantly, including GJR.
+
+---
+
+## Results: next 21 days (SPY)
+
+| Model | QLIKE | DM vs Naive | p-value | RA-GARCH vs this, p | MZ beta | Bias |
+|---|---|---|---|---|---|---|
+| Naive | 0.734 | - | - | <0.001 | 0.46 | -0.002 |
+| EWMA | 0.684 | -1.07 | 0.29 | 0.008 | 0.50 | 0.003 |
+| GARCH(1,1) | 0.433 | -3.45 | 0.001 | 0.30 | 0.60 | 0.019 |
+| GJR-GARCH | 0.422 | -3.20 | 0.001 | 0.26 | 0.57 | 0.026 |
+| HAR-RV | 0.470 | -3.03 | 0.003 | 0.59 | 0.88 | 0.006 |
+| RA-GARCH | 0.452 | -3.45 | 0.001 | - | 0.55 | 0.019 |
+| VIX | 0.434 | -2.92 | 0.004 | 0.63 | 0.79 | 0.035 |
+
+QLIKE (Patton 2011) is the main loss, lower is better. DM test uses Newey-West errors since the 21 day targets overlap. MZ beta comes from regressing actual on forecast, 1 is ideal.
+
+- At 21 days RA-GARCH beats naive and EWMA clearly, but it's statistically tied with GARCH, GJR, HAR and VIX. GJR has the lowest number but the gap isn't significant
+- the 1 day edge fades out because the multi day forecast relies on phi, and on SPY phi hits the 0.999 cap, so the forecast mean reverts too slowly
+- HAR is still the only unbiased one (Mincer-Zarnowitz p = 0.59)
 - VIX is ~3.5 vol points above realized on average (variance risk premium)
-- EWMA isn't significantly better than naive
 
 ![SPY forecast vs actual](imgs/spy_forecast_vs_actual.png)
 
 ---
 
-## Single stocks
+## Single stocks (21 day QLIKE)
 
-v1 used SPY weights on every ticker, which is why it kept underpredicting high vol stocks. Now each ticker has its own fit.
+Each ticker has its own fit.
 
-| Ticker | Naive | EWMA | GJR | HAR | GJR vs Naive p |
-|---|---|---|---|---|---|
-| SPY | 0.734 | 0.684 | 0.422 | 0.470 | 0.001 |
-| AAPL | 0.383 | 0.337 | 0.251 | 0.292 | <0.001 |
-| MSFT | 0.426 | 0.375 | 0.293 | 0.354 | <0.001 |
-| JPM | 0.513 | 0.495 | 0.333 | 0.378 | 0.006 |
-| XOM | 0.266 | 0.261 | 0.240 | 0.265 | 0.18 |
+| Ticker | Naive | EWMA | GJR | HAR | RA-GARCH | RA vs GJR p |
+|---|---|---|---|---|---|---|
+| SPY | 0.734 | 0.684 | 0.422 | 0.470 | 0.452 | 0.26 |
+| AAPL | 0.383 | 0.337 | 0.251 | 0.292 | 0.249 | 0.77 |
+| MSFT | 0.426 | 0.375 | 0.293 | 0.354 | 0.280 | 0.62 |
+| JPM | 0.513 | 0.495 | 0.333 | 0.378 | 0.345 | 0.11 |
+| XOM | 0.266 | 0.261 | 0.240 | 0.265 | 0.260 | 0.44 |
 
-GJR has the lowest QLIKE on all 5, significant on 4. XOM is the one that doesn't work, probably because its vol follows oil more than its own past returns.
+RA-GARCH is lowest on AAPL and MSFT, GJR on SPY, JPM and XOM. None of the RA vs GJR differences are significant. Both beat naive on 4 of 5 (not XOM, its vol follows oil more than its own past).
 
 ---
 
-## VaR backtest (SPY, 1 day)
+## VaR backtest (1 day)
+
+SPY:
 
 | Model | Level | Expected | Breaches | Kupiec p | Christoffersen p |
 |---|---|---|---|---|---|
 | GJR, Student-t | 99% | 22 | 39 | 0.002 | 0.71 |
 | GJR, skewed-t | 99% | 22 | 32 | 0.058 | 0.48 |
+| RA-GARCH | 99% | 22 | 25 | 0.60 | 0.28 |
 | Historical sim (250d) | 99% | 22 | 42 | <0.001 | 0.001 |
 | GJR, Student-t | 95% | 112 | 160 | <0.001 | 0.65 |
 | GJR, skewed-t | 95% | 112 | 136 | 0.027 | 0.64 |
+| RA-GARCH | 95% | 112 | 124 | 0.27 | 0.44 |
 | Historical sim (250d) | 95% | 112 | 128 | 0.14 | <0.001 |
 
 p above 0.05 = pass. Kupiec checks the number of breaches, Christoffersen checks if they come in clusters.
 
-- With Student-t errors there were too many breaches. The residuals had skew of -0.95 and a symmetric t can't handle that. Skewed-t fixed the 99% level
-- Historical sim gets the 95% count right but the breaches cluster, it's too slow when vol jumps
-- GARCH breaches don't cluster at either level
-- 95% skewed-t still breaches a bit too often
+All 5 tickers, 95% and 99% (10 tests each):
+
+| Model | Passed both tests |
+|---|---|
+| GJR, skewed-t | 6 / 10 |
+| RA-GARCH | 8 / 10 |
+
+- RA-GARCH is the only model that passes both tests at both levels on SPY
+- GJR with plain Student-t had too many breaches because the residuals have skew of -0.95. Skewed-t helped. RA-GARCH avoids the problem by using its own residual quantiles instead of a distribution
+- Historical sim gets the count close but breaches cluster, it's too slow when vol jumps
+- RA-GARCH fails on MSFT at both levels (141 and 34 breaches)
 
 ![VaR 2020](imgs/var_2020.png)
 
 ---
 
+## Things I tried that didn't make it
+
+- range without overnight gaps: SPY 21d QLIKE 0.508, much worse
+- 3 other ways to estimate the multi day persistence (ratio of means, variance targeting, picking phi to minimise in-sample 21 day loss). None beat GJR at 21 days, so I kept the simplest version instead of tuning on the test set
+
+---
+
 ## Limitations
 
-- GJR overreacts after big drops. 99% VaR went to -25% in March 2020 when the worst day was -12%. On average it forecasts too high
-- 95% VaR still fails Kupiec. Filtered historical simulation is next on the list
-- Realized vol is from close to close returns. Intraday data would give a cleaner target
+- In-sample log likelihood on SPY is slightly lower than GJR skewed-t (-5241.6 vs -5237.0), RA uses a symmetric t. The out of sample 1 day result goes the other way
+- phi hits the 0.999 cap on SPY, so 21 day forecasts mean revert too slowly. A two component version (short and long run vol) is the obvious next step
+- 99% VaR went to -28% in March 2020 when the worst day was -12%, overreacts after crashes like GJR does
+- Realized vol target is from close to close returns. Intraday data would give a cleaner target
 - FOMC and earnings days aren't modelled
-- Single asset models only, XOM would need an oil factor
 
 ---
 
 ## Files
 
 - `Statistical_Vol.ipynb` - full analysis
-- `volmodels.py` - models, rolling backtest, loss functions and stat tests
-- `test_statistical.py` - 19 tests incl. look-ahead checks for GARCH and HAR
+- `volmodels.py` - RA-GARCH, the standard models, rolling backtest, loss functions and stat tests
+- `test_statistical.py` - 25 tests incl. look-ahead checks, MLE recovering known params on simulated data
 - `Project_3.ipynb`, `test.py`, `test_project_3.py`, `volatility_model.joblib` - old XGBoost version
 
 ---
@@ -137,6 +193,6 @@ pytest test_statistical.py -v
 
 ## Stack
 
-Python, Pandas, NumPy, arch, statsmodels, SciPy, Matplotlib, yfinance
+Python, Pandas, NumPy, SciPy, arch, statsmodels, Matplotlib, yfinance
 
-Papers used: Bollerslev 1986, Glosten-Jagannathan-Runkle 1993, Hansen 1994, Corsi 2009, Patton 2011, Diebold-Mariano 1995, Kupiec 1995, Christoffersen 1998
+Papers used: Bollerslev 1986, Glosten-Jagannathan-Runkle 1993, Garman-Klass 1980, Hansen 1994, Barone-Adesi et al. 1999 (FHS), Corsi 2009, Patton 2011, Diebold-Mariano 1995, Kupiec 1995, Christoffersen 1998

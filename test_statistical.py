@@ -178,3 +178,96 @@ class TestVaRBacktests:
         spread = pd.Series(([1] + [0] * 99) * 10).astype(bool)
         assert christoffersen(clustered)[1] < 0.01
         assert christoffersen(spread)[1] > 0.05
+
+
+# ── RA-GARCH (my model) ────────────────────────────────────────────────────────
+
+def ra_sim(n=3000, seed=3):
+    # simulate from the model itself so we know the true params
+    np.random.seed(seed)
+    omega, alpha, beta, delta = 0.02, 0.15, 0.75, 0.10
+    var = np.zeros(n)
+    e = np.zeros(n)
+    rng = np.zeros(n)
+    var[0] = 1.0
+    for t in range(n):
+        if t > 0:
+            var[t] = omega + beta * var[t-1] + alpha * e[t-1]**2 * (e[t-1] < 0) + delta * rng[t-1]
+        e[t] = np.sqrt(var[t]) * np.random.standard_t(8) * np.sqrt(6 / 8)
+        # range is a noisy but unbiased read of the day's variance
+        rng[t] = var[t] * np.random.chisquare(4) / 4
+    dates = pd.date_range(end="2024-01-01", periods=n, freq="B")
+    return pd.Series(e, index=dates), pd.Series(rng, index=dates), (omega, alpha, beta, delta)
+
+
+class TestRAGARCH:
+
+    def test_filter_matches_loop(self):
+        # lfilter version has to give the same thing as the plain recursion
+        r, rng, params = ra_sim(300)
+        omega, alpha, beta, delta = params
+        e = r.values
+        var = ra_filter(params, e, rng.values)
+        manual = np.zeros(len(e) + 1)
+        manual[0] = e.var()
+        for t in range(1, len(e) + 1):
+            manual[t] = omega + beta * manual[t-1] + alpha * e[t-1]**2 * (e[t-1] < 0) + delta * rng.values[t-1]
+        np.testing.assert_allclose(var, manual, rtol=1e-10)
+
+    def test_mle_recovers_params(self):
+        r, rng, (omega, alpha, beta, delta) = ra_sim(3000)
+        p = ra_fit(r, rng)
+        assert p['converged']
+        assert abs(p['alpha'] - alpha) < 0.08
+        assert abs(p['beta'] - beta) < 0.1
+        assert abs(p['delta'] - delta) < 0.08
+
+    def test_multistep_matches_loop(self):
+        omega, phi, var1 = 0.03, 0.97, 2.5
+        manual = 0
+        v = var1
+        for k in range(21):
+            manual += v
+            v = omega + phi * v
+        assert abs(ra_multistep(np.array([var1]), omega, phi)[0] - manual) < 1e-10
+
+    def test_no_look_ahead(self):
+        # blowing up returns after a forecast day can't change that day's forecast
+        r, rng, _ = ra_sim(1500)
+        start = r.index[1200]
+        day = r.index[1230]
+        full = ra_forecast(r, rng, start)
+
+        r2, rng2 = r.copy(), rng.copy()
+        r2.loc[r.index > day] *= 10
+        rng2.loc[rng.index > day] *= 100
+        cut = ra_forecast(r2, rng2, start)
+        assert abs(full.loc[day, 'vol'] - cut.loc[day, 'vol']) < 1e-12
+        assert abs(full.loc[day, 'var_1d'] - cut.loc[day, 'var_1d']) < 1e-12
+
+    def test_up_days_dont_feed_in(self):
+        # a big up day with no range should not move the forecast, a big down day should
+        # checked on the last step: var[-1] vs omega + beta * var[-2]
+        omega, beta = 0.02, 0.8
+        params = (omega, 0.2, beta, 0.0)
+        e = np.zeros(50)
+        rng = np.zeros(50)
+        e_up, e_dn = e.copy(), e.copy()
+        e_up[-1], e_dn[-1] = 5.0, -5.0
+        up = ra_filter(params, e_up, rng)
+        dn = ra_filter(params, e_dn, rng)
+        assert abs(up[-1] - (omega + beta * up[-2])) < 1e-12
+        assert abs(dn[-1] - (omega + beta * dn[-2] + 0.2 * 25)) < 1e-12
+
+    def test_range_var(self):
+        idx = pd.date_range("2024-01-01", periods=3, freq="B")
+        c = pd.Series([100.0, 101.0, 99.0], index=idx)
+        o = pd.Series([100.0, 100.5, 100.0], index=idx)
+        hi = pd.Series([101.0, 102.0, 100.5], index=idx)
+        lo = pd.Series([99.0, 100.0, 98.5], index=idx)
+        rv = range_var(o, hi, lo, c)
+        assert len(rv) == 2 and (rv > 0).all()
+        # day 2 = overnight gap^2 + GK
+        gk = 0.5 * np.log(102 / 100) ** 2 - (2 * np.log(2) - 1) * np.log(101 / 100.5) ** 2
+        on = np.log(100.5 / 100) ** 2
+        assert abs(rv.iloc[0] - (on + gk) * 1e4) < 1e-10
